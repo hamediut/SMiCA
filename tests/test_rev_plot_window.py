@@ -167,7 +167,8 @@ def test_rev_plot_window():
 
     # Step 3: Create Qt application
     print("Creating Qt application...")
-    app = QApplication(sys.argv)
+    # Reuse the app if another test already created one - Qt allows only one per process.
+    app = QApplication.instance() or QApplication(sys.argv)
 
     # Step 4: Create and show the plot window
     print("Opening REV plot window...")

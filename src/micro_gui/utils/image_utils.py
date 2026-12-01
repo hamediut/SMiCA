@@ -1,7 +1,10 @@
 """Image utility functions."""
 
+import io
 import os
+import re
 import sys
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import numpy as np
 from PIL import Image
@@ -28,6 +31,76 @@ def long_path_safe(file_path):
     if path.startswith("\\\\"):
         return "\\\\?\\UNC\\" + path[2:]        # \\server\share\... -> \\?\UNC\server\share\...
     return "\\\\?\\" + path                     # X:\...            -> \\?\X:\...
+
+
+# Threads used for file work that mostly WAITS - opening/reading files and listing folders.
+# On a network share every file costs a fixed delay (seconds on a slow connection), during
+# which the other threads keep their own requests going. Measured on a slow share: 32
+# parallel slice reads were ~13x faster than one at a time, 8 were ~5x faster.
+FILE_IO_THREADS = 32
+
+
+def run_in_parallel(func, items, max_workers=FILE_IO_THREADS,
+                    progress_callback=None, should_cancel=None):
+    """
+    Call func(item) for every item on a pool of threads, and return the results in the
+    same order as `items` - or None if should_cancel() returned True.
+
+    Only worth it for work that mostly waits for files (see FILE_IO_THREADS) - it doesn't
+    speed up number crunching.
+
+    progress_callback(done, total) and should_cancel() are called from the CALLING thread
+    (never from the worker threads), at least every 0.1 s while waiting. So a GUI caller
+    can update a progress dialog and keep its window responsive from them.
+
+    An error raised by func is re-raised here.
+    """
+    items = list(items)
+    total = len(items)
+    results = [None] * total
+    pool = ThreadPoolExecutor(max_workers=max(1, min(max_workers, total)))
+    try:
+        futures = {pool.submit(func, item): index for index, item in enumerate(items)}
+        pending = set(futures)
+        n_done = 0
+        while pending:
+            done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+            for future in done:
+                results[futures[future]] = future.result()  # re-raises an error from func
+            n_done += len(done)
+            if progress_callback is not None:
+                progress_callback(n_done, total)
+            if should_cancel is not None and should_cancel():
+                return None
+    finally:
+        # After a cancel or an error: drop the calls that haven't started yet, and don't
+        # wait for the running ones (on a slow share one call can take a minute) - they
+        # finish in the background and their results are thrown away.
+        pool.shutdown(wait=False, cancel_futures=True)
+    return results
+
+
+# Size of the pieces distinct_values() counts at a time: small enough that the int64 copy
+# np.bincount makes of each piece stays ~128 MB, whatever the size of the image.
+_DISTINCT_VALUES_CHUNK = 16 * 1024 * 1024
+
+
+def distinct_values(image):
+    """
+    The sorted distinct values in `image` - the same result as np.unique(image).
+
+    np.unique sorts a full copy of the image: ~12 s and 1 GB of extra memory per GB of
+    volume. For 8- and 16-bit unsigned images (the usual type of segmented/label data)
+    this counts how often each possible value occurs instead (np.bincount), one piece at
+    a time - several times faster, without the full-size copy.
+    """
+    if image.dtype not in (np.uint8, np.uint16):
+        return np.unique(image)
+    flat = image.reshape(-1)  # a view (no copy) for a contiguous image
+    counts = np.zeros(np.iinfo(image.dtype).max + 1, dtype=np.int64)
+    for start in range(0, flat.size, _DISTINCT_VALUES_CHUNK):
+        counts += np.bincount(flat[start:start + _DISTINCT_VALUES_CHUNK], minlength=counts.size)
+    return np.flatnonzero(counts).astype(image.dtype)
 
 
 def get_image_info(image_data):
@@ -59,6 +132,181 @@ def load_multipage_tif(file_path):
     page directory on every .seek() call, which is much slower for many-page volumes.
     """
     return tifffile.imread(long_path_safe(file_path))
+
+
+def read_image_file(path):
+    """
+    Read one single-page image file (e.g. a 2D slice) into a numpy array.
+
+    The whole file is fetched with ONE read and then decoded from memory. Image readers
+    otherwise fetch a file in many small pieces, and on a network share every piece waits
+    a full round trip to the server - 2-3x slower on a slow share.
+
+    Decoded with PIL: unlike tifffile, PIL also reads LZW-compressed TIFFs without extra
+    packages.
+    """
+    with open(long_path_safe(path), 'rb') as f:
+        data = f.read()
+    with Image.open(io.BytesIO(data)) as img:
+        return np.array(img)
+
+
+def load_slice_stack(slice_paths, progress_callback=None, should_cancel=None):
+    """
+    Read a list of single-page 2D image files, already in Z order, into one 3D
+    (Z, Y, X) volume.
+
+    The slices are read on FILE_IO_THREADS threads at once (see run_in_parallel), each
+    straight into its place in the output array. That array is allocated once, so peak
+    memory is the volume plus one slice per thread - not twice the volume, which a list
+    of slices followed by np.stack() would need.
+
+    Standalone (no GUI dependency) so it can be called from a background QThread.
+
+    Args:
+        slice_paths: the slice files, in Z order.
+        progress_callback, should_cancel: optional, see run_in_parallel - progress counts
+            slices read.
+
+    Returns:
+        the (Z, Y, X) volume, or None if should_cancel() returned True.
+
+    Raises:
+        ValueError: if a file isn't a 2D image, or not every slice has the same shape.
+    """
+    first = read_image_file(slice_paths[0])
+    if first.ndim != 2:
+        raise ValueError(
+            f"Expected 2D slice files, but {os.path.basename(slice_paths[0])} has shape {first.shape}"
+        )
+
+    volume = np.empty((len(slice_paths),) + first.shape, dtype=first.dtype)
+    volume[0] = first
+
+    def read_into_volume(z):
+        slice_2d = read_image_file(slice_paths[z])
+        if slice_2d.shape != first.shape:
+            raise ValueError(
+                f"Not all slices have the same shape: {os.path.basename(slice_paths[z])} is "
+                f"{slice_2d.shape}, but {os.path.basename(slice_paths[0])} is {first.shape}"
+            )
+        volume[z] = slice_2d  # every thread writes its own slice, so they never overlap
+
+    def on_progress(done, total):
+        progress_callback(done + 1, total + 1)  # + 1: the first slice, read above
+
+    finished = run_in_parallel(
+        read_into_volume, range(1, len(slice_paths)),
+        progress_callback=on_progress if progress_callback is not None else None,
+        should_cancel=should_cancel,
+    )
+    return None if finished is None else volume
+
+
+def load_volume(source, progress_callback=None, should_cancel=None):
+    """
+    Load the 3D volume of ONE time step of a 4D dataset.
+
+    `source` says where the volume is stored:
+        - a path (str) to one multi-page TIFF file, or
+        - a list of 2D slice file paths, already in Z order (one subfolder of slices,
+          see File > Import Time Series).
+
+    Every place that loads a time step goes through this function, so it works the same
+    for both storage layouts.
+
+    progress_callback and should_cancel (see run_in_parallel) are only used for a list of
+    slices; a multi-page TIFF is read in one go.
+
+    Returns:
+        the (Z, Y, X) volume, or None if should_cancel() returned True.
+    """
+    if isinstance(source, (str, os.PathLike)):
+        return load_multipage_tif(source)
+    return load_slice_stack(source, progress_callback=progress_callback, should_cancel=should_cancel)
+
+
+# ---------------------------------------------------------------------------------------
+# Finding image files in folders, sorted by a number in their names (File > Import ...).
+# ---------------------------------------------------------------------------------------
+
+TIFF_EXTENSIONS = ('.tif', '.tiff')
+
+# Passed as `position` to number_in_name() / sort_by_number_in_name(): use the LAST number
+# in each name, whatever its index - robust when names contain different amounts of numbers.
+LAST_NUMBER = -1
+
+
+def list_tiff_files(folder):
+    """Names (not full paths) of the TIFF files directly inside `folder`, in alphabetical order."""
+    return sorted(
+        name for name in os.listdir(long_path_safe(folder))
+        if name.lower().endswith(TIFF_EXTENSIONS)
+    )
+
+
+def list_slice_folders(folder, progress_callback=None, should_cancel=None):
+    """
+    The subfolders of `folder` that directly contain at least one TIFF file, each with
+    the names of those TIFF files (= the slices of that volume).
+
+    Only lists files - no image is opened. The subfolders are listed on several threads
+    at once (see run_in_parallel): on a slow network share listing one folder of a few
+    thousand files can take about a minute.
+
+    Args:
+        folder: the parent folder.
+        progress_callback, should_cancel: optional, see run_in_parallel - progress counts
+            subfolders listed.
+
+    Returns:
+        list of (subfolder_name, tiff_file_names), in alphabetical order of the subfolder
+        names - or None if should_cancel() returned True.
+    """
+    with os.scandir(long_path_safe(folder)) as entries:
+        subfolders = sorted(entry.name for entry in entries if entry.is_dir())
+
+    file_lists = run_in_parallel(
+        lambda name: list_tiff_files(os.path.join(folder, name)), subfolders,
+        progress_callback=progress_callback, should_cancel=should_cancel,
+    )
+    if file_lists is None:
+        return None
+    return [(name, files) for name, files in zip(subfolders, file_lists) if files]
+
+
+def number_in_name(name, position):
+    """
+    The number at `position` among all the numbers in `name` (left to right, counting
+    from 0), or the last one for position=LAST_NUMBER. None if `name` doesn't have one
+    there.
+
+    e.g. number_in_name("scan_2024_t05.tif", 1) -> 5 ("2024" is position 0)
+    """
+    numbers = re.findall(r'\d+', name)
+    if position == LAST_NUMBER:
+        return int(numbers[-1]) if numbers else None
+    return int(numbers[position]) if position < len(numbers) else None
+
+
+def sort_by_number_in_name(names, position):
+    """
+    Sort names by the number at `position` in each name (see number_in_name).
+
+    Returns:
+        (rows, missing): rows is a list of (name, number) in ascending number order;
+        missing lists the names that have no number at that position (left out of rows).
+    """
+    rows = []
+    missing = []
+    for name in names:
+        number = number_in_name(name, position)
+        if number is None:
+            missing.append(name)
+        else:
+            rows.append((name, number))
+    rows.sort(key=lambda row: row[1])
+    return rows, missing
 
 
 # ---------------------------------------------------------------------------------------

@@ -10,12 +10,10 @@ from typing import Optional, List
 
 from PySide6.QtWidgets import (
     QMainWindow, QLabel, QFileDialog, QScrollArea, QStatusBar, QDialog,
-    QSlider, QVBoxLayout, QWidget, QMessageBox, QProgressBar, QApplication, QCheckBox
+    QSlider, QVBoxLayout, QWidget, QMessageBox, QProgressBar, QProgressDialog, QApplication, QCheckBox
 )
 from PySide6.QtGui import QPixmap, QImage
 from PySide6.QtCore import Qt, QThread, Signal
-
-from PIL import Image
 
 from .widgets import ImageDisplayWidget
 from .save_dialog_helper import (
@@ -52,7 +50,7 @@ from .minkowski_evolution_settings_dialog import MinkowskiEvolutionSettingsDialo
 from .minkowski_evolution_plot_window import MinkowskiEvolutionPlotWindow
 
 from ..utils.image_utils import (
-    load_multipage_tif, long_path_safe, default_slice_names, save_tiff, save_tiff_sequence
+    load_multipage_tif, load_volume, distinct_values, default_slice_names, save_tiff, save_tiff_sequence
 )
 
 #connected components
@@ -258,18 +256,18 @@ class ChordLengthEvolutionThread(QThread):
 class ChordLengthEvolutionStreamingThread(QThread):
     """
     Streaming counterpart to ChordLengthEvolutionThread - loads, computes, and discards
-    ONE volume at a time from a list of file paths, instead of requiring the whole 4D
-    stack to already be loaded in memory.
+    ONE volume at a time from a list of volume sources (see load_volume), instead of
+    requiring the whole 4D stack to already be loaded in memory.
     """
 
     finished = Signal(list, list)
     error = Signal(str)
     progress = Signal(int, int)  # (completed, total)
 
-    def __init__(self, file_paths, step: int, num_points: int, nbins: int,
+    def __init__(self, volume_sources, step: int, num_points: int, nbins: int,
                  stack_labels=None, reverse: bool = False):
         super().__init__()
-        self.file_paths = file_paths
+        self.volume_sources = volume_sources
         self.step = step
         self.num_points = num_points
         self.nbins = nbins
@@ -278,12 +276,12 @@ class ChordLengthEvolutionStreamingThread(QThread):
 
     def run(self):
         try:
-            n_files = len(self.file_paths)
+            n_volumes = len(self.volume_sources)
 
             if self.reverse:
-                array_positions = list(range(n_files - 1, -1, -self.step))
+                array_positions = list(range(n_volumes - 1, -1, -self.step))
             else:
-                array_positions = list(range(0, n_files, self.step))
+                array_positions = list(range(0, n_volumes, self.step))
 
             if self.stack_labels is not None:
                 slice_indices = [self.stack_labels[pos] for pos in array_positions]
@@ -293,7 +291,7 @@ class ChordLengthEvolutionStreamingThread(QThread):
             total = len(array_positions)
             results_list = []
             for i, pos in enumerate(array_positions):
-                volume = load_multipage_tif(self.file_paths[pos])
+                volume = load_volume(self.volume_sources[pos])
                 result = compute_chord_length_result(
                     volume, phase=1, num_points=self.num_points, nbins=self.nbins,
                 )
@@ -364,7 +362,8 @@ class MinkowskiEvolutionThread(QThread):
 class MinkowskiEvolutionStreamingThread(QThread):
     """
     Streaming counterpart to MinkowskiEvolutionThread - for a 4D time series that
-    was imported as a list of file paths (one 3D volume per time step) instead of
+    was imported as a list of volume sources (one 3D volume per time step - a
+    multi-page TIFF or a subfolder of slices, see load_volume) instead of
     eagerly loaded and stacked into one big in-memory array. Loads, computes, and
     discards ONE volume at a time, so peak memory is one volume's worth regardless
     of how many time steps there are - this is what makes datasets too large to
@@ -378,23 +377,23 @@ class MinkowskiEvolutionStreamingThread(QThread):
     error = Signal(str)
     progress = Signal(int, int)
 
-    def __init__(self, file_paths, step: int, resolution: float,
+    def __init__(self, volume_sources, step: int, resolution: float,
                  stack_labels=None, reverse: bool = False):
         super().__init__()
-        self.file_paths = file_paths
+        self.volume_sources = volume_sources
         self.step = step
         self.resolution = resolution
         self.stack_labels = stack_labels
         self.reverse = reverse
-    
+
     def run(self):
         try:
-            n_files = len(self.file_paths)
+            n_volumes = len(self.volume_sources)
 
             if self.reverse:
-                array_positions = list(range(n_files - 1, -1, -self.step))
+                array_positions = list(range(n_volumes - 1, -1, -self.step))
             else:
-                array_positions = list(range(0, n_files, self.step))
+                array_positions = list(range(0, n_volumes, self.step))
 
             if self.stack_labels is not None:
                 slice_indices = [self.stack_labels[pos] for pos in array_positions]
@@ -406,7 +405,7 @@ class MinkowskiEvolutionStreamingThread(QThread):
             for i, pos in enumerate(array_positions):
                 # one volume in memory at a time - overwritten (and garbage
                 # collected) the moment the next iteration loads a new one
-                volume = load_multipage_tif(self.file_paths[pos])
+                volume = load_volume(self.volume_sources[pos])
                 results_list.append(minkowski_3d(volume, res=self.resolution))
                 self.progress.emit(i + 1, total)
 
@@ -608,7 +607,8 @@ class SliceEvolutionThread(QThread):
 class SliceEvolutionStreamingThread(QThread):
     """
     Streaming counterpart to SliceEvolutionThread - for a 4D time series imported as a
-    list of file paths (one 3D volume per time step) instead of eagerly loaded and
+    list of volume sources (one 3D volume per time step - a multi-page TIFF or a
+    subfolder of slices, see load_volume) instead of eagerly loaded and
     stacked into one big in-memory array. Loads, computes, and discards ONE volume at a
     time - same reasoning as MinkowskiEvolutionStreamingThread.
 
@@ -620,12 +620,12 @@ class SliceEvolutionStreamingThread(QThread):
     error = Signal(str)
     progress = Signal(int, int)  # (completed, total)
 
-    def __init__(self, file_paths, selected_polytopes: List[str], step: int,
+    def __init__(self, volume_sources, selected_polytopes: List[str], step: int,
                  reference_index: int = 0, compute_omega: bool = True,
                  compute_delta_omega: bool = True, signed_delta_omega: bool = False,
                  stack_labels=None, reverse: bool = False):
         super().__init__()
-        self.file_paths = file_paths
+        self.volume_sources = volume_sources
         self.selected_polytopes = selected_polytopes
         self.step = step
         self.reference_index = reference_index
@@ -637,12 +637,12 @@ class SliceEvolutionStreamingThread(QThread):
 
     def run(self):
         try:
-            n_files = len(self.file_paths)
+            n_volumes = len(self.volume_sources)
 
             if self.reverse:
-                array_positions = list(range(n_files - 1, -1, -self.step))
+                array_positions = list(range(n_volumes - 1, -1, -self.step))
             else:
-                array_positions = list(range(0, n_files, self.step))
+                array_positions = list(range(0, n_volumes, self.step))
 
             if self.stack_labels is not None:
                 slice_indices = [self.stack_labels[pos] for pos in array_positions]
@@ -655,7 +655,7 @@ class SliceEvolutionStreamingThread(QThread):
             for i, pos in enumerate(array_positions):
                 # one volume in memory at a time - overwritten (and garbage collected)
                 # the moment the next iteration loads a new one
-                volume = load_multipage_tif(self.file_paths[pos])
+                volume = load_volume(self.volume_sources[pos])
                 raw, scaled = compute_3d_polytope_curves(volume, self.selected_polytopes)
                 raw_curves_list.append(raw)
                 scaled_curves_list.append(scaled)
@@ -803,6 +803,10 @@ class ImageViewer(QMainWindow):
         self.current_file_path: Optional[str] = None
         self.current_slice_index: int = 0
         self.current_time_index: int = 0 # which 3D volume (T axis) is showing, 4D data only
+        # Low-memory 4D import only ('4d_time_series_streaming'): one entry per time step,
+        # each a multi-page TIF path or a list of slice paths - see load_volume(). Only the
+        # first volume is in memory; the *StreamingThread classes load the rest one by one.
+        self.current_volume_sources: Optional[list] = None
 
         # Crop Center: the open (non-modal) settings dialog and the background search, if any.
         self.crop_center_dialog: Optional[CropCenterDialog] = None
@@ -1026,13 +1030,23 @@ class ImageViewer(QMainWindow):
         """
         Validate that image contains only 0 and 1 values.
 
+        For integer (and bool) images min() and max() settle it: with min >= 0 and max <= 1
+        the only possible values are 0 and 1. That takes ~0.1 s per GB of volume - the full
+        list of distinct values is only worked out when the image is NOT binary, for the
+        warning message.
+
         Args:
             image_data: Image data to validate
 
         Returns:
             Tuple of (is_valid, unique_values)
         """
-        unique_values = np.unique(image_data)
+        if image_data.dtype == bool or np.issubdtype(image_data.dtype, np.integer):
+            lowest, highest = image_data.min(), image_data.max()
+            if lowest >= 0 and highest <= 1:
+                return True, np.unique(np.array([lowest, highest], dtype=image_data.dtype))
+
+        unique_values = distinct_values(image_data)
         if not np.all(np.isin(unique_values, [0, 1])):
             return False, unique_values
         return True, unique_values
@@ -1225,11 +1239,7 @@ class ImageViewer(QMainWindow):
             try:
                 image_data = self._load_multipage_tif(file_path)
 
-                # # Note whether this image needs binarizing before it can be used in calculations -
-                # doesn't block loading, just informs the status message below.
-
-                is_valid, unique_values = self.validate_binary_image(image_data)
-                
+                # _finalize_loaded_image checks whether this image needs binarizing.
                 self.current_file_path = file_path
                 self._finalize_loaded_image(image_data, os.path.basename(file_path), data_mode='3d_volume' if image_data.ndim == 3 else '2d')
 
@@ -1360,23 +1370,55 @@ class ImageViewer(QMainWindow):
         self.setWindowTitle(f"SMiCA - [{dims}] - {source_label}")   
 
 
-    def _load_and_stack_2d_files(self, file_paths):
+    def _load_volumes_with_progress(self, volume_sources) -> Optional[List[np.ndarray]]:
+        """
+        Load each source with load_volume() - a multi-page TIF, or a list of 2D slice files
+        read into one (N, Y, X) stack - behind a progress dialog with a Cancel button.
 
-        """Load a list of 2D image files and stack them into a single (N, H, W) array."""
-        slices = [np.array(Image.open(long_path_safe(p))) for p in file_paths]
-        shapes = {s.shape for s in slices}
-        if len(shapes) > 1:
-            raise ValueError(f"Not all files have the same shape - found: {shapes}")
-        return np.stack(slices, axis=0)
+        Runs on the GUI thread, but stays responsive: load_volume reads the slice files on
+        parallel threads and calls back here every 0.1 s, which repaints the window. Loading
+        one large volume from a slow network share can take many minutes.
 
-    def _load_and_stack_3d_files(self, file_paths):
-        """Load a list of multi-page TIF files (each a 3D (Z, Y, X) volume) and stack them
-        into a single 4D (T, Z, Y, X) array - one volume per time step."""
-        volumes = [self._load_multipage_tif(p) for p in file_paths]
+        Returns:
+            one array per source, or None if the user cancelled.
+        """
+        n_volumes = len(volume_sources)
+        progress = QProgressDialog("Reading images...", "Cancel", 0, 0, self)
+        progress.setWindowTitle("Loading Images")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)  # show straight away
+        # Keep the dialog open (and its bar full) between volumes, instead of closing it
+        # each time one volume is complete.
+        progress.setAutoReset(False)
+        progress.setAutoClose(False)
 
+        volumes = []
+        try:
+            for t, source in enumerate(volume_sources):
+                prefix = f"Volume {t + 1} of {n_volumes}: " if n_volumes > 1 else ""
+                progress.setLabelText(prefix + "reading...")
+                QApplication.processEvents()  # show the new label before the (slow) first file
+
+                def on_progress(done, total, prefix=prefix):
+                    progress.setMaximum(total)
+                    progress.setValue(done)
+                    progress.setLabelText(f"{prefix}read {done} of {total} slices")
+                    QApplication.processEvents()  # repaint, and let Cancel be clicked
+
+                volume = load_volume(source, progress_callback=on_progress, should_cancel=progress.wasCanceled)
+                if volume is None:
+                    return None  # cancelled
+                volumes.append(volume)
+        finally:
+            progress.close()
+        return volumes
+
+    def _stack_volumes(self, volumes):
+        """Check that every time step is a 3D (Z, Y, X) volume of the same shape, and stack
+        them into a single 4D (T, Z, Y, X) array."""
         not_3d = [v.shape for v in volumes if v.ndim != 3]
         if not_3d:
-            raise ValueError(f"Expected every file to be a multi-page (3D) TIF, but found a single-page file: shape {not_3d[0]}")
+            raise ValueError(f"Expected every time step to be a 3D volume, but found a single-page file: shape {not_3d[0]}")
 
         shapes = {v.shape for v in volumes}
         if len(shapes) > 1:
@@ -1396,12 +1438,16 @@ class ImageViewer(QMainWindow):
 
         file_paths = dialog.get_sorted_file_paths()
         try:
-            image_data = self._load_and_stack_2d_files(file_paths)
-            # slices = [np.array(Image.open(p)) for p in file_paths]
+            # The slice files are one "source" for load_volume, read into one (Z, Y, X) stack.
+            loaded = self._load_volumes_with_progress([file_paths])
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load slice images:\n{str(e)}")
             return
-        
+        if loaded is None:
+            self.status_bar.showMessage("Import cancelled")
+            return
+        image_data = loaded[0]
+
         # shapes = {s.shape for s in slices}
         # if len(shapes) > 1:
         #     QMessageBox.critical(self, "Mismatched Slice Sizes", f"Not all slices have the same shape - found: {shapes}")
@@ -1422,41 +1468,57 @@ class ImageViewer(QMainWindow):
 
     def open_import_time_series_dialog(self):
 
-        """Import a time series (2D slices, or full 3D volumes) of images from a folder."""
+        """Import a time series of images from a folder: 2D slices, full 3D volumes (one
+        multi-page TIF each), or 3D volumes stored as subfolders of 2D slices."""
 
         dialog = ImportSequenceDialog(ask_file_type= True, parent = self)
 
         if dialog.exec() != QDialog.Accepted:
             return
 
-        # Reset here (not just set below) so a PREVIOUS streaming import's file paths can
-        # never leak into a differently-loaded dataset opened via this same method.
-        self.current_volume_file_paths = None
+        # Only streaming mode keeps the sources; None for every other import, so a PREVIOUS
+        # streaming import's sources never leak into a differently-loaded dataset.
+        streaming_sources = None
         slice_file_names = None  # only set for 2D time steps, the one case that is a 3D (T, Y, X) stack
         try:
-            if dialog.get_is_3d_files() and dialog.get_low_memory_mode():
-                # Streaming mode: don't load every volume - remember the file paths (used by
-                # MinkowskiEvolutionStreamingThread later) and preview only the FIRST volume,
-                # so a 100-volume dataset that can't fit in RAM as one array still opens.
-                file_paths = dialog.get_sorted_file_paths()
-                self.current_volume_file_paths = file_paths
-                image_data = load_multipage_tif(file_paths[0])
-                data_mode = '4d_time_series_streaming'
+            if dialog.get_is_3d_volumes():
+                # One "source" per time step: a multi-page TIF path, or the list of one
+                # subfolder's slice paths - load_volume() reads either kind.
+                volume_sources = dialog.get_volume_sources()
 
-            elif dialog.get_is_3d_files():
-                          
-                image_data =  self._load_and_stack_3d_files(dialog.get_sorted_file_paths())
-                data_mode = '4d_time_series'
+                if dialog.get_low_memory_mode():
+                    # Streaming mode: don't load every volume - remember the sources (used by
+                    # the *StreamingThread classes later) and preview only the FIRST volume,
+                    # so a 100-volume dataset that can't fit in RAM as one array still opens.
+                    streaming_sources = volume_sources
+                    loaded = self._load_volumes_with_progress(volume_sources[:1])
+                    image_data = None if loaded is None else loaded[0]
+                    data_mode = '4d_time_series_streaming'
+                else:
+                    loaded = self._load_volumes_with_progress(volume_sources)
+                    image_data = None if loaded is None else self._stack_volumes(loaded)
+                    data_mode = '4d_time_series'
             else:
-                image_data = self._load_and_stack_2d_files(dialog.get_sorted_file_paths())
+                # One 2D image per time step: all files together are one "source" for
+                # load_volume, read into one (T, Y, X) stack.
+                file_paths = dialog.get_sorted_file_paths()
+                loaded = self._load_volumes_with_progress([file_paths])
+                image_data = None if loaded is None else loaded[0]
                 data_mode = 'time_series'
-                slice_file_names = [os.path.basename(p) for p in dialog.get_sorted_file_paths()]
+                slice_file_names = [os.path.basename(p) for p in file_paths]
 
 
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to load time-step images:\n{str(e)}")
             return
-        
+
+        if image_data is None:  # the user cancelled loading - the previous image stays as it was
+            self.status_bar.showMessage("Import cancelled")
+            return
+
+        # Set only after loading succeeded - on failure the previous dataset stays on screen,
+        # and it must keep its own sources.
+        self.current_volume_sources = streaming_sources
         self.current_file_path = dialog.folder_path
         # dialog.get_sorted_values() = the real numbers extracted from each filename, in the
         # same order as the stack we just built - this is what makes the colorbar/x-axis in
@@ -1653,7 +1715,7 @@ class ImageViewer(QMainWindow):
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
         
-        unique_values = np.unique(self.current_image_data)
+        unique_values = distinct_values(self.current_image_data)
         if len(unique_values) <= 1:
             QMessageBox.information(self, "Nothing to Binarize", "This image already has only one pixel value.")
             return
@@ -2353,7 +2415,7 @@ class ImageViewer(QMainWindow):
 
         streaming = self.data_mode == '4d_time_series_streaming'
         if streaming:
-            n_slices = len(self.current_volume_file_paths)
+            n_slices = len(self.current_volume_sources)
             is_3d = True  # streaming mode only exists for "many 3D volumes"
         else:
             n_slices = self.current_image_data.shape[0]
@@ -2387,7 +2449,7 @@ class ImageViewer(QMainWindow):
 
         if streaming:
             self.evolution_thread = SliceEvolutionStreamingThread(
-                self.current_volume_file_paths, dialog.get_selected_polytopes(), dialog.get_step(),
+                self.current_volume_sources, dialog.get_selected_polytopes(), dialog.get_step(),
                 reference_index=dialog.get_reference_index(),
                 compute_omega=dialog.get_compute_omega(),
                 compute_delta_omega=dialog.get_compute_delta_omega(),
@@ -2506,7 +2568,7 @@ class ImageViewer(QMainWindow):
                       ('time_series', '4d_time_series', '4d_time_series_streaming') else "slice")
 
         streaming = self.data_mode == '4d_time_series_streaming'
-        n_slices = len(self.current_volume_file_paths) if streaming else self.current_image_data.shape[0]
+        n_slices = len(self.current_volume_sources) if streaming else self.current_image_data.shape[0]
 
 
         dialog = ChordLengthEvolutionSettingsDialog(n_slices, axis_label = axis_label, parent = self)
@@ -2530,7 +2592,7 @@ class ImageViewer(QMainWindow):
 
         if streaming:
             self.chord_length_evolution_thread = ChordLengthEvolutionStreamingThread(
-                self.current_volume_file_paths,
+                self.current_volume_sources,
                 dialog.get_step(),
                 dialog.get_num_points(),
                 dialog.get_nbins(),
@@ -2592,7 +2654,7 @@ class ImageViewer(QMainWindow):
         axis_label = ("time step" if self.data_mode in 
                       ('time_series', '4d_time_series', '4d_time_series_streaming') else "slice")
         if streaming:
-            n_slices = len(self.current_volume_file_paths)
+            n_slices = len(self.current_volume_sources)
             is_3d = True # streaming mode only exists for "many 3D volumes"
         else:
             n_slices = self.current_image_data.shape[0]
@@ -2619,7 +2681,7 @@ class ImageViewer(QMainWindow):
 
         if streaming:
             self.minkowski_evolution_thread = MinkowskiEvolutionStreamingThread(
-                self.current_volume_file_paths,
+                self.current_volume_sources,
                 dialog.get_step(),
                 dialog.get_resolution(),
                 stack_labels=self.stack_labels,
