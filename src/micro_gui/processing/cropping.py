@@ -60,6 +60,31 @@ class CropBox:
             return yx
         return (slice(self.z_start, self.z_stop),) + yx
 
+    def fits_in(self, shape_zyx) -> bool:
+        """True if the box is non-empty and lies completely inside a (Z, Y, X) volume of this shape."""
+        n_z, n_y, n_x = shape_zyx
+        return (0 <= self.z_start < self.z_stop <= n_z
+                and 0 <= self.y_start < self.y_stop <= n_y
+                and 0 <= self.x_start < self.x_stop <= n_x)
+
+
+def combine_crop_boxes(outer: Optional[CropBox], inner: CropBox) -> CropBox:
+    """
+    Express `inner` in the coordinates of the original image, when `inner` was chosen on
+    an image that had already been cropped to `outer` - e.g. a Z range picked after a
+    center crop. Cutting the result out of the original gives the same voxels as cutting
+    `outer` and then `inner`.
+
+    outer=None means the image wasn't cropped before, so `inner` is returned as it is.
+    """
+    if outer is None:
+        return inner
+    return CropBox(
+        z_start=outer.z_start + inner.z_start, z_stop=outer.z_start + inner.z_stop,
+        y_start=outer.y_start + inner.y_start, y_stop=outer.y_start + inner.y_stop,
+        x_start=outer.x_start + inner.x_start, x_stop=outer.x_start + inner.x_stop,
+    )
+
 
 def exterior_value_candidates(image: np.ndarray) -> List[Tuple[object, float]]:
     """

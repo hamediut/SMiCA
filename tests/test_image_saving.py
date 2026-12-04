@@ -8,6 +8,7 @@ a sequence (File > Import Single 3D Volume (from Z-Slice Files)).
 
 import numpy as np
 import pytest
+import tifffile
 from PIL import Image
 
 from src.micro_gui.utils.image_utils import (
@@ -77,6 +78,43 @@ def test_save_tiff_writes_bool_as_zero_one_uint8(tmp_path):
 def test_save_tiff_reports_progress_per_page(tmp_path):
     calls = []
     save_tiff(str(tmp_path / "v.tif"), make_volume(), progress_callback=lambda done, total: calls.append((done, total)))
+    assert calls == [(z, 6) for z in range(1, 7)]
+
+
+def test_save_tiff_compressed_is_lossless_and_smaller(tmp_path):
+    # Label data with long runs of one value - like a segmented volume.
+    volume = np.zeros((6, 40, 50), dtype=np.uint8)
+    volume[:, 10:30, 5:45] = 2
+    volume[2:4, 15:20, 10:20] = 3
+    plain, packed = tmp_path / "plain.tif", tmp_path / "packed.tif"
+    save_tiff(str(plain), volume)
+    save_tiff(str(packed), volume, compress=True)
+
+    read_back = load_multipage_tif(str(packed))
+    assert read_back.shape == volume.shape and read_back.dtype == volume.dtype
+    np.testing.assert_array_equal(read_back, volume)  # lossless: every value kept exactly
+    assert packed.stat().st_size < plain.stat().st_size / 5
+
+    with tifffile.TiffFile(packed) as tif:
+        assert len(tif.series) == 1 and len(tif.pages) == 6  # ONE volume, not 6 separate images
+        assert tif.pages[0].compression == tifffile.COMPRESSION.ADOBE_DEFLATE
+
+
+@pytest.mark.parametrize("image", [
+    np.arange(20 * 30, dtype=np.uint16).reshape(20, 30),      # 2D, 16-bit
+    np.random.default_rng(0).random((3, 8, 9)) > 0.5,        # bool volume
+])
+def test_save_tiff_compressed_other_types(tmp_path, image):
+    path = tmp_path / "img.tif"
+    save_tiff(str(path), image, compress=True)
+    expected = image.astype(np.uint8) if image.dtype == bool else image
+    np.testing.assert_array_equal(load_multipage_tif(str(path)), expected)
+
+
+def test_save_tiff_compressed_reports_every_page(tmp_path):
+    calls = []
+    save_tiff(str(tmp_path / "v.tif"), make_volume(), compress=True,
+              progress_callback=lambda done, total: calls.append((done, total)))
     assert calls == [(z, 6) for z in range(1, 7)]
 
 

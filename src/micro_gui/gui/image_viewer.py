@@ -3,6 +3,7 @@ Main image viewer window for the Micro_GUI application.
 """
 
 import os
+import shutil
 import time
 import weakref
 import numpy as np
@@ -10,7 +11,8 @@ from typing import Optional, List
 
 from PySide6.QtWidgets import (
     QMainWindow, QLabel, QFileDialog, QScrollArea, QStatusBar, QDialog,
-    QSlider, QVBoxLayout, QWidget, QMessageBox, QProgressBar, QProgressDialog, QApplication, QCheckBox
+    QSlider, QVBoxLayout, QWidget, QMessageBox, QProgressBar, QProgressDialog, QApplication, QCheckBox,
+    QInputDialog
 )
 from PySide6.QtGui import QPixmap, QImage
 from PySide6.QtCore import Qt, QThread, Signal
@@ -50,7 +52,11 @@ from .minkowski_evolution_settings_dialog import MinkowskiEvolutionSettingsDialo
 from .minkowski_evolution_plot_window import MinkowskiEvolutionPlotWindow
 
 from ..utils.image_utils import (
-    load_multipage_tif, load_volume, distinct_values, default_slice_names, save_tiff, save_tiff_sequence
+    load_multipage_tif, load_volume, binarize, distinct_values, default_slice_names, save_tiff, save_tiff_sequence
+)
+from ..utils.time_series_export import (
+    UNITS_PER_VOLUME, export_time_series, find_settings_conflict, make_export_info,
+    merge_export_info, read_export_info, write_export_info
 )
 
 #connected components
@@ -65,7 +71,10 @@ from .connected_components_settings_dialog import ConnectedComponentsSettingsDia
 
 # cropping
 from .crop_center_dialog import CropCenterDialog
-from ..processing.cropping import CropBox, crop_image, exterior_value_candidates, find_center_crop_box
+from .crop_z_range_dialog import CropZRangeDialog
+from ..processing.cropping import (
+    CropBox, combine_crop_boxes, crop_image, exterior_value_candidates, find_center_crop_box
+)
 
 ## caclulation threads for background processing, so GUI remains responsive
 
@@ -265,9 +274,12 @@ class ChordLengthEvolutionStreamingThread(QThread):
     progress = Signal(int, int)  # (completed, total)
 
     def __init__(self, volume_sources, step: int, num_points: int, nbins: int,
-                 stack_labels=None, reverse: bool = False):
+                 stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None):
         super().__init__()
         self.volume_sources = volume_sources
+        # Recorded for the whole series (Process > Cropping / Binarize), applied as each volume loads.
+        self.crop_box = crop_box
+        self.foreground_value = foreground_value
         self.step = step
         self.num_points = num_points
         self.nbins = nbins
@@ -291,7 +303,8 @@ class ChordLengthEvolutionStreamingThread(QThread):
             total = len(array_positions)
             results_list = []
             for i, pos in enumerate(array_positions):
-                volume = load_volume(self.volume_sources[pos])
+                volume = load_volume(self.volume_sources[pos], crop_box=self.crop_box,
+                                     foreground_value=self.foreground_value)
                 result = compute_chord_length_result(
                     volume, phase=1, num_points=self.num_points, nbins=self.nbins,
                 )
@@ -378,9 +391,12 @@ class MinkowskiEvolutionStreamingThread(QThread):
     progress = Signal(int, int)
 
     def __init__(self, volume_sources, step: int, resolution: float,
-                 stack_labels=None, reverse: bool = False):
+                 stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None):
         super().__init__()
         self.volume_sources = volume_sources
+        # Recorded for the whole series (Process > Cropping / Binarize), applied as each volume loads.
+        self.crop_box = crop_box
+        self.foreground_value = foreground_value
         self.step = step
         self.resolution = resolution
         self.stack_labels = stack_labels
@@ -405,7 +421,8 @@ class MinkowskiEvolutionStreamingThread(QThread):
             for i, pos in enumerate(array_positions):
                 # one volume in memory at a time - overwritten (and garbage
                 # collected) the moment the next iteration loads a new one
-                volume = load_volume(self.volume_sources[pos])
+                volume = load_volume(self.volume_sources[pos], crop_box=self.crop_box,
+                                     foreground_value=self.foreground_value)
                 results_list.append(minkowski_3d(volume, res=self.resolution))
                 self.progress.emit(i + 1, total)
 
@@ -623,9 +640,12 @@ class SliceEvolutionStreamingThread(QThread):
     def __init__(self, volume_sources, selected_polytopes: List[str], step: int,
                  reference_index: int = 0, compute_omega: bool = True,
                  compute_delta_omega: bool = True, signed_delta_omega: bool = False,
-                 stack_labels=None, reverse: bool = False):
+                 stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None):
         super().__init__()
         self.volume_sources = volume_sources
+        # Recorded for the whole series (Process > Cropping / Binarize), applied as each volume loads.
+        self.crop_box = crop_box
+        self.foreground_value = foreground_value
         self.selected_polytopes = selected_polytopes
         self.step = step
         self.reference_index = reference_index
@@ -655,7 +675,8 @@ class SliceEvolutionStreamingThread(QThread):
             for i, pos in enumerate(array_positions):
                 # one volume in memory at a time - overwritten (and garbage collected)
                 # the moment the next iteration loads a new one
-                volume = load_volume(self.volume_sources[pos])
+                volume = load_volume(self.volume_sources[pos], crop_box=self.crop_box,
+                                     foreground_value=self.foreground_value)
                 raw, scaled = compute_3d_polytope_curves(volume, self.selected_polytopes)
                 raw_curves_list.append(raw)
                 scaled_curves_list.append(scaled)
@@ -751,6 +772,77 @@ class SaveImageThread(QThread):
         except Exception as e:
             self.error.emit(str(e))
 
+
+class ExportTimeSeriesThread(QThread):
+    """
+    Thread for File > Save As > Time Series: writes every time step as one multi-page TIFF
+    (see export_time_series in utils/time_series_export.py). On a slow network share this
+    can take hours, so it can be cancelled with requestInterruption() - the volume being
+    loaded is dropped, the ones already written stay, and a later export into the same
+    folder continues from there.
+
+    Each time step comes either from the files on disk (low-memory mode: `volume_sources`,
+    loaded with the series crop + foreground value applied), or from the 4D array in
+    memory (`image_data`, which already has them applied).
+    """
+
+    finished = Signal(list, int, bool)   # (file names written, number skipped, cancelled)
+    error = Signal(str)
+    progress = Signal(int, int)          # (done, total), in UNITS_PER_VOLUME per volume
+    volume_started = Signal(int, int, str)  # (number from 1, volumes to write, file name)
+
+    def __init__(self, folder: str, file_names: List[str], volume_sources=None, image_data=None,
+                 crop_box=None, foreground_value=None):
+        super().__init__()
+        self.folder = folder
+        self.file_names = file_names
+        self.volume_sources = volume_sources
+        self.image_data = image_data
+        self.crop_box = crop_box
+        self.foreground_value = foreground_value
+
+    def _load_time_step(self, t, progress_callback, should_cancel):
+        if self.image_data is not None:
+            return self.image_data[t]
+        return load_volume(self.volume_sources[t], crop_box=self.crop_box,
+                           foreground_value=self.foreground_value,
+                           progress_callback=progress_callback, should_cancel=should_cancel)
+
+    def run(self):
+        try:
+            written, n_skipped, cancelled = export_time_series(
+                self.folder, self.file_names, self._load_time_step,
+                # emit() can be called from this worker thread; Qt delivers the signals to
+                # the GUI thread, which updates the progress dialog.
+                progress_callback=self.progress.emit,
+                should_cancel=self.isInterruptionRequested,
+                on_volume_start=self.volume_started.emit,
+            )
+            self.finished.emit(written, n_skipped, cancelled)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+def _is_same_or_inside(path: str, folder: str) -> bool:
+    """True if `path` is `folder` itself or somewhere inside it (case-insensitive on Windows)."""
+    path = os.path.normcase(os.path.abspath(path))
+    folder = os.path.normcase(os.path.abspath(folder))
+    try:
+        return os.path.commonpath([path, folder]) == folder
+    except ValueError:  # e.g. on different drives
+        return False
+
+
+def _format_duration(seconds: float) -> str:
+    """e.g. 40 -> "40 s", 600 -> "10 min", 5000 -> "1 h 23 min"."""
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds} s"
+    if seconds < 90 * 60:
+        return f"{round(seconds / 60)} min"
+    return f"{seconds // 3600} h {round(seconds % 3600 / 60)} min"
+
+
 class ImageViewer(QMainWindow):
     """
     Main window for the Micro_GUI image viewer application.
@@ -808,12 +900,40 @@ class ImageViewer(QMainWindow):
         # first volume is in memory; the *StreamingThread classes load the rest one by one.
         self.current_volume_sources: Optional[list] = None
 
+        # 4D time series only - settings for the series as a whole. In low-memory mode they
+        # can't be applied to the volumes on disk, so they are recorded here and applied to
+        # every volume as it is loaded: by the *StreamingThread calculations, Preview Time
+        # Step and File > Save As > Time Series. The preview shows them applied already.
+        # Crop box (Process > Cropping), in the coordinates of the ORIGINAL volumes - each
+        # new crop is combined with the earlier ones (see combine_crop_boxes).
+        self.series_crop_box: Optional[CropBox] = None
+        # Process > Binarize's foreground value, or None if not binarized.
+        self.series_foreground_value = None
+        # One name per time step (its subfolder's name, or its file name without ".tif") -
+        # File > Save As > Time Series names the exported files after them.
+        self.time_step_names: Optional[List[str]] = None
+        # Low-memory mode: which time step the preview shows (Process > Cropping > Preview Time Step).
+        self.preview_time_index: int = 0
+        # Data type of the time steps as stored on disk (the preview's changes when binarized).
+        self.series_source_dtype = None
+        # Image size part of the window title, e.g. "880 x 880 x 880", so the title can be
+        # updated without recomputing it (see _set_title).
+        self._title_dims: str = ""
+
         # Crop Center: the open (non-modal) settings dialog and the background search, if any.
         self.crop_center_dialog: Optional[CropCenterDialog] = None
         self.crop_thread: Optional[CropCenterThread] = None
+        # The image a running center crop search was started for - its result is only
+        # applied if that image is still the one shown.
+        self._crop_search_image: Optional[np.ndarray] = None
+        # Crop Z Range: the open (non-modal) settings dialog, if any.
+        self.crop_z_dialog: Optional[CropZRangeDialog] = None
 
         # File > Save As: the background thread writing the image to disk, if any.
         self.save_thread: Optional[SaveImageThread] = None
+        # File > Save As > Time Series: the background export and its progress dialog, if any.
+        self.export_thread: Optional["ExportTimeSeriesThread"] = None
+        self.export_progress: Optional[QProgressDialog] = None
 
         # Initialize UI components
         self._setup_ui()
@@ -922,6 +1042,12 @@ class ImageViewer(QMainWindow):
             "Save the current image as one TIFF file - a multi-page TIFF for a 3D volume")
         save_single_action.triggered.connect(self.save_as_single_image)
 
+        save_series_action = save_as_menu.addAction("&Time Series (one TIFF per time step)...")
+        save_series_action.setStatusTip(
+            "Save every time step of a 4D time series as one multi-page TIFF in a folder, with "
+            "the crop and binarization applied - e.g. to work on a large dataset from local files")
+        save_series_action.triggered.connect(self.save_as_time_series)
+
         file_menu.addSeparator()
 
         exit_action = file_menu.addAction("E&xit")
@@ -945,6 +1071,22 @@ class ImageViewer(QMainWindow):
             "completely inside the sample, removing the exterior (air) around it"
         )
         crop_center_action.triggered.connect(self.open_crop_center_dialog)
+
+        crop_z_action = cropping_menu.addAction("Crop &Z Range...")
+        crop_z_action.setStatusTip(
+            "Keep only a range of Z slices - e.g. cut the top or bottom off a column, or "
+            "choose where a cube starts"
+        )
+        crop_z_action.triggered.connect(self.open_crop_z_range_dialog)
+
+        cropping_menu.addSeparator()
+
+        preview_step_action = cropping_menu.addAction("Preview &Time Step...")
+        preview_step_action.setStatusTip(
+            "Low-memory time series: show another time step, with the crop and binarization "
+            "applied, e.g. to check that the crop still fits the sample there"
+        )
+        preview_step_action.triggered.connect(self.open_preview_time_step_dialog)
 
         # SMD menu
         smd_menu = menubar.addMenu("&SMDs")
@@ -1248,7 +1390,8 @@ class ImageViewer(QMainWindow):
                 self.status_bar.showMessage(f"Error: {str(e)}")
 
     def _finalize_loaded_image(self, image_data: np.ndarray, source_label: str, data_mode: str, stack_labels=None,
-                               warn_if_not_binary: bool = True, slice_file_names: Optional[List[str]] = None):
+                               warn_if_not_binary: bool = True, slice_file_names: Optional[List[str]] = None,
+                               keep_series_settings: bool = False):
 
         """
         Shared tail-end of loading any image (single file or imported sequence): validates
@@ -1269,6 +1412,11 @@ class ImageViewer(QMainWindow):
         names. Left as None, a 3D array gets "<source_label without extension>_0000.tif",
         ... instead (e.g. a volume opened from one multi-page TIFF); 2D and 4D data get
         None, since they can't be saved as a sequence.
+
+        keep_series_settings=True keeps the 4D time series settings (series crop box,
+        foreground value, time step names, previewed time step) - for a crop or another
+        preview of the SAME dataset. Any other load resets them, so they never carry over
+        to a different dataset.
         """
 
         # Normalise shapes that are really 2D but arrive with a third axis,
@@ -1302,6 +1450,12 @@ class ImageViewer(QMainWindow):
         self.current_time_index = 0
         self.data_mode = data_mode
         self.stack_labels = stack_labels
+        if not keep_series_settings:
+            self.series_crop_box = None
+            self.series_foreground_value = None
+            self.time_step_names = None
+            self.preview_time_index = 0
+            self.series_source_dtype = None
 
         # Default names for saving as an image sequence. Checked against the shape AFTER the
         # normalisation above: e.g. a 1-file folder import arrives as (1, H, W) but is
@@ -1367,13 +1521,36 @@ class ImageViewer(QMainWindow):
                     "Use Process > Binarize to select a foreground label before running calculations."
                 )
 
-        self.setWindowTitle(f"SMiCA - [{dims}] - {source_label}")   
+        self._title_dims = dims
+        self._set_title(source_label)
+
+    def _set_title(self, source_label: str):
+        """Window title: image size (from the last _finalize_loaded_image) and what is shown."""
+        self.setWindowTitle(f"SMiCA - [{self._title_dims}] - {source_label}")
+
+    def _series_source_label(self) -> str:
+        """
+        Window-title label for a 4D time series: the folder name, plus what the viewer
+        records for the whole series - so it's always visible that calculations and the
+        export will apply them. e.g. "Interior_mask (preview: time step 5, cropped, foreground = 2)".
+        """
+        name = os.path.basename(os.path.normpath(self.current_file_path)) if self.current_file_path else "time series"
+        notes = []
+        if self.data_mode == '4d_time_series_streaming' and self.stack_labels is not None:
+            notes.append(f"preview: time step {self.stack_labels[self.preview_time_index]}")
+        if self.series_crop_box is not None:
+            notes.append("cropped")
+        if self.series_foreground_value is not None:
+            notes.append(f"foreground = {self.series_foreground_value}")
+        return f"{name} ({', '.join(notes)})" if notes else name
 
 
-    def _load_volumes_with_progress(self, volume_sources) -> Optional[List[np.ndarray]]:
+    def _load_volumes_with_progress(self, volume_sources, crop_box=None,
+                                    foreground_value=None) -> Optional[List[np.ndarray]]:
         """
         Load each source with load_volume() - a multi-page TIF, or a list of 2D slice files
         read into one (N, Y, X) stack - behind a progress dialog with a Cancel button.
+        crop_box and foreground_value are passed on to load_volume.
 
         Runs on the GUI thread, but stays responsive: load_volume reads the slice files on
         parallel threads and calls back here every 0.1 s, which repaints the window. Loading
@@ -1405,7 +1582,8 @@ class ImageViewer(QMainWindow):
                     progress.setLabelText(f"{prefix}read {done} of {total} slices")
                     QApplication.processEvents()  # repaint, and let Cancel be clicked
 
-                volume = load_volume(source, progress_callback=on_progress, should_cancel=progress.wasCanceled)
+                volume = load_volume(source, crop_box=crop_box, foreground_value=foreground_value,
+                                     progress_callback=on_progress, should_cancel=progress.wasCanceled)
                 if volume is None:
                     return None  # cancelled
                 volumes.append(volume)
@@ -1529,6 +1707,17 @@ class ImageViewer(QMainWindow):
             slice_file_names=slice_file_names,
         )
 
+        # Names of the time steps, for the files File > Save As > Time Series writes: a
+        # subfolder's name as it is, a file's name without ".tif". (Set after
+        # _finalize_loaded_image, which resets it for every new dataset.)
+        if dialog.get_is_3d_volumes():
+            self.time_step_names = [
+                os.path.splitext(os.path.basename(path))[0] if isinstance(source, str)
+                else os.path.basename(os.path.normpath(path))
+                for path, source in zip(dialog.get_sorted_file_paths(), dialog.get_volume_sources())
+            ]
+            self.series_source_dtype = image_data.dtype
+
     # ----------------------------------------------------------------------------------
     # File > Save As
     # ----------------------------------------------------------------------------------
@@ -1547,8 +1736,8 @@ class ImageViewer(QMainWindow):
         if self.data_mode in ('4d_time_series', '4d_time_series_streaming'):
             QMessageBox.information(
                 self, "Save Not Available",
-                "Saving is available for 2D images, 3D volumes and time series of 2D images.\n\n"
-                "4D time series (a 3D volume per step) can't be saved yet."
+                "This is a 4D time series (a 3D volume per time step) - use File > Save As > "
+                "Time Series to save it, one TIFF file per time step."
             )
             return False
 
@@ -1677,6 +1866,249 @@ class ImageViewer(QMainWindow):
         self.save_thread.error.connect(self.on_save_error)
         self.save_thread.start()
 
+    def save_as_time_series(self):
+        """
+        File > Save As > Time Series: write every time step of a 4D time series as ONE
+        multi-page TIFF (compressed losslessly with Deflate - every value is kept exactly)
+        in a folder the user picks, named after the time
+        step's subfolder or file - saved as the data is shown: with the series crop applied,
+        and binarized only if the user binarized it (Process > Binarize), otherwise with
+        all the original labels.
+
+        Meant for large datasets read from a slow network share: each time step is read
+        once (only the slices inside the crop), and the exported folder can then be
+        imported with File > Import Time Series ("a full 3D volume") and analysed from
+        compact local files. See utils/time_series_export.py.
+
+        The export runs in the background (ExportTimeSeriesThread) with a progress dialog
+        that can cancel it. An export_info.json next to the files records how they were
+        made; exporting into the same folder again (with the same settings) continues an
+        interrupted export, skipping the time steps whose files are already there.
+        """
+        if self.data_mode not in ('4d_time_series', '4d_time_series_streaming'):
+            QMessageBox.information(
+                self, "Not a 4D Time Series",
+                "Save As > Time Series is for time series with a 3D volume per time step "
+                "(File > Import Time Series).\n\nUse Save As > Single Image or Image Sequence "
+                "for other images."
+            )
+            return
+        if self.export_thread is not None and self.export_thread.isRunning():
+            QMessageBox.information(self, "Export in Progress", "An export is already running - please wait for it to finish.")
+            return
+
+        streaming = self.data_mode == '4d_time_series_streaming'
+        n_steps = len(self.current_volume_sources) if streaming else self.current_image_data.shape[0]
+        if self.time_step_names is None or len(self.time_step_names) != n_steps:
+            QMessageBox.warning(self, "Can't Export", "The names of the time steps are unknown - please import the time series again.")
+            return
+
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select Folder to Save the Time Series In", suggested_save_dir()
+        )
+        if not folder:
+            return  # cancelled
+        folder = os.path.normpath(folder)
+
+        # Writing into the imported folder would mix the new files with the source data -
+        # and could even replace source files that have the same names.
+        source_folder = os.path.normpath(self.current_file_path)
+        if _is_same_or_inside(folder, source_folder):
+            QMessageBox.warning(
+                self, "Choose Another Folder",
+                f"Please choose a folder outside the imported folder:\n{source_folder}\n\n"
+                "(e.g. a new, empty folder on a local disk)"
+            )
+            return
+
+        fg = self.series_foreground_value
+        file_names = [f"{name}.tif" for name in self.time_step_names]
+        existing = [name for name in file_names if os.path.exists(os.path.join(folder, name))]
+        n_to_do = len(file_names) - len(existing)
+
+        # The files are saved exactly as the data is shown: binarized if the user binarized
+        # (Process > Binarize), otherwise with all the original labels.
+        binarized = fg is not None
+        # Every exported volume has the preview's shape (it has the crop applied already).
+        shape = self.current_image_data.shape if streaming else self.current_image_data.shape[1:]
+        if binarized:
+            export_dtype = np.uint8  # binarize() gives 0/1 uint8
+        elif streaming and self.series_source_dtype is not None:
+            export_dtype = self.series_source_dtype  # as stored on disk
+        else:
+            export_dtype = self.current_image_data.dtype
+        n_voxels = int(np.prod(shape, dtype=np.int64))
+        volume_bytes = n_voxels * np.dtype(export_dtype).itemsize
+        free_bytes = shutil.disk_usage(folder).free
+
+        box = self.series_crop_box
+        crop_text = ("none" if box is None else
+                     f"X {box.x_start}-{box.x_stop - 1}, Y {box.y_start}-{box.y_stop - 1}, "
+                     f"Z {box.z_start}-{box.z_stop - 1} of the original volumes")
+        values_text = (f"binarized 0/1 (foreground = {fg})" if binarized
+                       else "the original labels (not binarized)")
+        lines = [
+            f"Export {n_steps} time steps as one TIFF file each, to:\n{folder}\n",
+            f"Each volume: {shape[2]} x {shape[1]} x {shape[0]} (X x Y x Z), "
+            f"{volume_bytes / 1e9:.2f} GB in memory",
+            f"Crop: {crop_text}",
+            f"Values: {values_text}",
+            f"Files: {file_names[0]} ... {file_names[-1]}",
+            "Compression: Deflate (lossless) - segmented images usually shrink 10-20x",
+        ]
+        if existing:
+            lines.append(f"\n{len(existing)} of these files are already in the folder and will be skipped.")
+        lines.append(f"\nTo write: {n_to_do} volumes, at most {n_to_do * volume_bytes / 1e9:.1f} GB "
+                     f"before compression (free in the folder's drive: {free_bytes / 1e9:.0f} GB)")
+
+        confirm = QMessageBox(self)
+        confirm.setWindowTitle("Save As Time Series")
+        confirm.setIcon(QMessageBox.Question)
+        confirm.setText("\n".join(lines))
+        confirm.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+        confirm.button(QMessageBox.Ok).setText("Export")
+        if confirm.exec() != QMessageBox.Ok:
+            return
+
+        # export_info.json: an earlier export into this folder must have used the same
+        # settings, otherwise its files and the new ones don't belong together. Checked
+        # before anything else - files with the right names but another crop must never
+        # count as "already exported".
+        info = make_export_info(
+            source_folder, box, fg, binarized, shape, export_dtype,
+            time_steps=list(zip(file_names, self.time_step_names, self.stack_labels or range(n_steps))),
+        )
+        try:
+            old_info = read_export_info(folder)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Can't Read export_info.json", f"The folder has an unreadable export_info.json:\n{e}")
+            return
+        if old_info is not None:
+            conflict = find_settings_conflict(old_info, info)
+            if conflict is not None:
+                QMessageBox.warning(
+                    self, "Different Export in This Folder",
+                    "This folder already holds an export made with different settings "
+                    f"('{conflict}': {old_info.get(conflict)} there, {info.get(conflict)} now).\n\n"
+                    "Files of two different exports shouldn't be mixed - please choose another folder."
+                )
+                return
+        elif existing:
+            # Same names, but nothing says how those files were made - skipping them could
+            # silently keep different data.
+            QMessageBox.warning(
+                self, "Files Already There",
+                f"{len(existing)} files with the same names (e.g. {existing[0]}) are already in this "
+                "folder, but they weren't written by an export (no export_info.json).\n\n"
+                "Please choose another folder."
+            )
+            return
+
+        if n_to_do == 0:
+            self.status_bar.showMessage(f"Nothing to export - all {n_steps} time steps are already in {folder}")
+            return
+
+        # The compressed size isn't known before writing - only warn when even the
+        # uncompressed size doesn't fit, and let the user decide.
+        needed_bytes = n_to_do * n_voxels * np.dtype(export_dtype).itemsize
+        if needed_bytes > free_bytes:
+            reply = QMessageBox.question(
+                self, "Disk Space",
+                f"Uncompressed, the export would need {needed_bytes / 1e9:.1f} GB, but only "
+                f"{free_bytes / 1e9:.1f} GB are free on that drive.\n\n"
+                "The files are compressed, so they will most likely fit (segmented images "
+                "usually shrink 10-20x). Export anyway?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
+        write_export_info(folder, merge_export_info(old_info, info))
+        remember_save_dir(os.path.join(folder, file_names[0]))  # the next Save dialog opens here
+
+        self.export_thread = ExportTimeSeriesThread(
+            folder, file_names,
+            volume_sources=self.current_volume_sources if streaming else None,
+            # in memory the crop and binarization are applied to the data already
+            image_data=None if streaming else self.current_image_data,
+            crop_box=box if streaming else None,
+            foreground_value=fg if streaming else None,
+        )
+
+        # Non-modal: the viewer stays usable during an export that can take hours.
+        progress = QProgressDialog(f"Exporting {n_to_do} time steps...", "Cancel",
+                                   0, n_to_do * UNITS_PER_VOLUME, self)
+        progress.setWindowTitle("Save As Time Series")
+        progress.setWindowModality(Qt.NonModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+        progress.canceled.connect(self._cancel_export)
+        self.export_progress = progress
+        self._export_folder = folder
+        self._export_step_text = ""
+        self._export_start_time = time.perf_counter()
+
+        self.export_thread.volume_started.connect(self.on_export_volume_started)
+        self.export_thread.progress.connect(self.on_export_progress)
+        self.export_thread.finished.connect(self.on_export_finished)
+        self.export_thread.error.connect(self.on_export_error)
+        self.export_thread.start()
+        self.status_bar.showMessage(f"Exporting {n_to_do} time steps to {folder}...")
+
+    def _cancel_export(self):
+        """The export progress dialog's Cancel button: stop after the volume being loaded."""
+        if self.export_thread is not None and self.export_thread.isRunning():
+            self.export_thread.requestInterruption()
+            self.status_bar.showMessage("Cancelling the export...")
+
+    def on_export_volume_started(self, number: int, count: int, file_name: str):
+        self._export_step_text = f"Time step {number} of {count}: {file_name}"
+        if self.export_progress is not None and not self.export_progress.wasCanceled():
+            self.export_progress.setLabelText(self._export_step_text)
+
+    def on_export_progress(self, done: int, total: int):
+        """Move the export progress bar, with the estimated time left."""
+        if self.export_progress is None or self.export_progress.wasCanceled():
+            return
+        self.export_progress.setValue(done)
+        elapsed = time.perf_counter() - self._export_start_time
+        eta_text = ""
+        if done > 0:
+            eta_text = f" - about {_format_duration(elapsed / done * (total - done))} left"
+        self.export_progress.setLabelText(f"{self._export_step_text}\n{done / total:.0%} done{eta_text}")
+
+    def _close_export_progress(self):
+        if self.export_progress is not None:
+            self.export_progress.canceled.disconnect(self._cancel_export)  # closing isn't cancelling
+            self.export_progress.close()
+            self.export_progress = None
+
+    def on_export_finished(self, written: list, n_skipped: int, cancelled: bool):
+        """The export ended (completely or cancelled) - report it in the status bar."""
+        self._close_export_progress()
+        skipped_text = f" ({n_skipped} already there before)" if n_skipped else ""
+        if cancelled:
+            self.status_bar.showMessage(
+                f"Export cancelled after {len(written)} of the time steps{skipped_text} - export "
+                f"into the same folder again to continue: {self._export_folder}"
+            )
+        else:
+            self.status_bar.showMessage(
+                f"Exported {len(written)} time steps to: {self._export_folder}{skipped_text}"
+            )
+
+    def on_export_error(self, error_msg: str):
+        self._close_export_progress()
+        QMessageBox.critical(
+            self, "Export Error",
+            f"The export stopped with an error:\n{error_msg}\n\n"
+            "The time steps written before it are complete; exporting into the same folder "
+            "again continues from there."
+        )
+        self.status_bar.showMessage(f"Export error: {error_msg}")
+
     def on_save_finished(self, destination: str):
         """Saving is done - report it in the status bar (no pop-up, to keep saving quick)."""
         self.progress_bar.setVisible(False)
@@ -1714,7 +2146,19 @@ class ImageViewer(QMainWindow):
         if self.current_image_data is None:
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
-        
+
+        # A 4D time series is binarized as a whole, and the foreground value is recorded for
+        # it (series_foreground_value). Binarizing it a second time would have to be combined
+        # with the first, which isn't supported.
+        if (self.data_mode in ('4d_time_series', '4d_time_series_streaming')
+                and self.series_foreground_value is not None):
+            QMessageBox.information(
+                self, "Already Binarized",
+                f"This time series is already binarized (foreground = {self.series_foreground_value}).\n\n"
+                "To choose another foreground value, import it again."
+            )
+            return
+
         unique_values = distinct_values(self.current_image_data)
         if len(unique_values) <= 1:
             QMessageBox.information(self, "Nothing to Binarize", "This image already has only one pixel value.")
@@ -1731,7 +2175,14 @@ class ImageViewer(QMainWindow):
         foreground_value = self.binarize_dialog.get_foreground_value()
 
         # Replace the current image with its binarized version: chosen value -> 1, everything else -> 0
-        self.current_image_data = np.where(self.current_image_data == foreground_value, 1, 0).astype(np.uint8)
+        self.current_image_data = binarize(self.current_image_data, foreground_value)
+
+        # A 4D time series records the value for the whole series. In low-memory mode only
+        # the preview is in memory, so every other time step is binarized the same way as it
+        # is loaded (streaming calculations, Preview Time Step, Save As > Time Series).
+        if self.data_mode in ('4d_time_series', '4d_time_series_streaming'):
+            self.series_foreground_value = foreground_value
+            self._set_title(self._series_source_label())
 
         # Value range changed (e.g. a multi-label 0-4 image is now just 0-1) - refresh the
         # stored display bounds so numpy_to_qpixmap normalizes against the new range.
@@ -1746,11 +2197,11 @@ class ImageViewer(QMainWindow):
         self.display_current_slice()
 
         self.status_bar.showMessage(f"Binarized: pixel value {foreground_value} set as foreground")
-        QMessageBox.information(
-            self,
-            "Binarization Complete",
-            f"Pixel value {foreground_value} is now the foreground (1); everything else is background (0)."
-        )
+        message = f"Pixel value {foreground_value} is now the foreground (1); everything else is background (0)."
+        if self.data_mode == '4d_time_series_streaming':
+            message += ("\n\nThis applies to every time step: each one is binarized the same way "
+                        "when it is loaded for a calculation.")
+        QMessageBox.information(self, "Binarization Complete", message)
 
     def open_crop_center_dialog(self):
         """
@@ -1774,24 +2225,25 @@ class ImageViewer(QMainWindow):
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
 
-        # In a time series the first axis is time, not Z, and streaming mode only has one
-        # volume in memory - neither fits "one fixed box for the whole image" yet.
-        if self.data_mode in ('time_series', '4d_time_series', '4d_time_series_streaming'):
+        # In a 2D time series the first axis is time, not Z - one box over it would mix up
+        # time steps and slices.
+        if self.data_mode == 'time_series':
             QMessageBox.information(
                 self, "Crop Center Not Available",
-                "Crop Center currently works on single 2D images and 3D volumes only.\n\n"
-                "Time series (2D + time or 3D + time) aren't supported yet."
+                "Crop Center works on 2D images, 3D volumes and 4D time series (a 3D volume "
+                "per time step).\n\nTime series of 2D images aren't supported."
             )
             return
 
-        is_3d = self.current_image_data.ndim == 3
+        volume = self._crop_volume()
+        is_3d = volume.ndim == 3
 
         # Only values found along the image edges can be the air around the sample, so
         # the dialog offers just those (most common first) instead of every value.
         # Kept on self - with show() instead of exec() this method returns immediately, and
         # Python would otherwise garbage-collect the dialog while it is still on screen.
         self.crop_center_dialog = CropCenterDialog(
-            exterior_value_candidates(self.current_image_data), is_3d=is_3d, parent=self
+            exterior_value_candidates(volume), is_3d=is_3d, parent=self
         )
 
         # Remember which image the dialog was opened for (checked when OK is clicked). A
@@ -1827,10 +2279,11 @@ class ImageViewer(QMainWindow):
             return
 
         dialog = self.crop_center_dialog
-        is_3d = self.current_image_data.ndim == 3
+        volume = self._crop_volume()
+        is_3d = volume.ndim == 3
 
         # Progress = slices searched for the sample (the slow first step of the box search)
-        total = self.current_image_data.shape[0] if is_3d else 1
+        total = volume.shape[0] if is_3d else 1
 
         # Determinate progress bar, driven by the shared on_evolution_progress handler,
         # which also shows the estimated remaining time in the status bar.
@@ -1842,8 +2295,11 @@ class ImageViewer(QMainWindow):
         self.status_bar.showMessage(f"{self._evolution_description}: 0/{total}")
         QApplication.processEvents()
 
+        # The box is searched in `volume`, but it is applied to the image as a whole (every
+        # time step of a 4D series) - remember which image that is.
+        self._crop_search_image = self.current_image_data
         self.crop_thread = CropCenterThread(
-            self.current_image_data,
+            volume,
             exterior_value=dialog.get_exterior_value(),
             make_cube=dialog.get_make_cube(),
             margin=dialog.get_margin(),
@@ -1861,11 +2317,13 @@ class ImageViewer(QMainWindow):
 
         # The box belongs to the image it was computed on. If the user loaded or binarized
         # another image while the search was running, don't apply it to that one.
-        image = self.crop_thread.image_data
-        # The thread object stays around on self; drop its reference so the full-size
+        image = self.crop_thread.image_data  # the volume searched (one time step of a 4D series)
+        target = self._crop_search_image
+        # The thread object stays around on self; drop the references so the full-size
         # original can be freed once the cropped copy replaces it.
         self.crop_thread.image_data = None
-        if image is not self.current_image_data:
+        self._crop_search_image = None
+        if target is not self.current_image_data:
             self.status_bar.showMessage("Center crop discarded - the image changed while it was being computed")
             return
 
@@ -1904,32 +2362,74 @@ class ImageViewer(QMainWindow):
             "Largest box around the center that lies inside the sample:\n\n"
             + "\n".join(ranges) + "\n\n"
             f"New size: {new_size}, was {old_size}.\n\n"
-            "This replaces the image in the viewer (the file on disk is not changed). Crop now?",
+            + self._crop_effect_text() + " Crop now?",
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             self.status_bar.showMessage("Center crop cancelled")
             return
 
-        self._apply_center_crop(box)
+        self._apply_crop(box, "center crop")
 
     def on_crop_center_error(self, error_msg: str):
         """Handle an error while searching for the center crop box."""
 
         self.crop_thread.image_data = None  # same reason as in on_crop_center_finished
+        self._crop_search_image = None
         self.progress_bar.setVisible(False)
         self.progress_bar.setMaximum(0)
         QMessageBox.critical(self, "Crop Center Error", f"Could not find a center crop:\n{error_msg}")
         self.status_bar.showMessage(f"Error: {error_msg}")
 
-    def _apply_center_crop(self, box: CropBox):
-        """Replace the current image with the contents of `box` and refresh the whole view."""
+    def _crop_volume(self) -> np.ndarray:
+        """
+        The 2D image or 3D volume the crop tools look at: the current image - or, for a 4D
+        time series in memory, the time step shown. (The box found on it is then cut from
+        every time step, see _apply_crop.)
+        """
+        if self.data_mode == '4d_time_series':
+            return self.current_image_data[self.current_time_index]
+        return self.current_image_data
 
-        cropped = crop_image(self.current_image_data, box)
+    def _crop_effect_text(self) -> str:
+        """What a crop will change, for the confirmation messages - depends on the kind of data."""
+        if self.data_mode == '4d_time_series_streaming':
+            return ("This crops the preview now, and every time step the same way when it is "
+                    "loaded for a calculation or File > Save As > Time Series (the files on disk "
+                    "are not changed).")
+        if self.data_mode == '4d_time_series':
+            return "This crops every time step in the viewer the same way (the files on disk are not changed)."
+        return "This replaces the image in the viewer (the file on disk is not changed)."
 
-        # Shown in the window title, e.g. "sample.tif (center crop)".
-        base_name = os.path.basename(self.current_file_path) if self.current_file_path else "image"
-        source_label = f"{base_name} (center crop)"
+    def _apply_crop(self, box: CropBox, description: str):
+        """
+        Replace the current image with the contents of `box` and refresh the whole view.
+
+        `box` is in the coordinates of the image as currently shown. For a 4D time series
+        the same box is cut from every time step: from the 4D array in memory, or - in
+        low-memory mode - from the preview, with the box recorded (series_crop_box, in the
+        coordinates of the original volumes) so every other time step is cropped the same
+        way as it is loaded.
+
+        description: what kind of crop this is, e.g. "center crop" - shown in the title.
+        """
+        is_series = self.data_mode in ('4d_time_series', '4d_time_series_streaming')
+
+        if self.data_mode == '4d_time_series':
+            # every time step at once; .copy() for the same reason as in crop_image()
+            cropped = self.current_image_data[(slice(None),) + box.slices(3)].copy()
+        else:
+            cropped = crop_image(self.current_image_data, box)
+
+        if is_series:
+            # Combined with any earlier crop, so the recorded box always refers to the
+            # original volumes - e.g. a Z range chosen after a center crop.
+            self.series_crop_box = combine_crop_boxes(self.series_crop_box, box)
+            source_label = self._series_source_label()
+        else:
+            # Shown in the window title, e.g. "sample.tif (center crop)".
+            base_name = os.path.basename(self.current_file_path) if self.current_file_path else "image"
+            source_label = f"{base_name} ({description})"
 
         # Keep the names of the slices that survive the crop, so a later Save As > Image
         # Sequence still writes e.g. "rock_0250.tif" for what was slice 250 before cropping.
@@ -1940,15 +2440,118 @@ class ImageViewer(QMainWindow):
         # Reuse the normal "new image loaded" path: it resets the sliders, the display range,
         # any connected-components result (its labels no longer line up with the cropped
         # image) and the window title. data_mode stays the same - a cropped 3D volume is
-        # still a 3D volume.
+        # still a 3D volume - and so do the time series' labels and settings.
         self._finalize_loaded_image(
             cropped, source_label, data_mode=self.data_mode, warn_if_not_binary=False,
-            slice_file_names=slice_file_names,
+            slice_file_names=slice_file_names, stack_labels=self.stack_labels,
+            keep_series_settings=True,
         )
 
         depth, height, width = box.size_zyx
-        size = f"{width} x {height} x {depth}" if cropped.ndim == 3 else f"{width} x {height}"
-        self.status_bar.showMessage(f"Cropped to the center box: {size}")
+        size = f"{width} x {height} x {depth}" if cropped.ndim >= 3 else f"{width} x {height}"
+        which = "every time step" if is_series else "the image"
+        self.status_bar.showMessage(f"Cropped {which} ({description}): {size}")
+
+    def open_crop_z_range_dialog(self):
+        """
+        Process > Cropping > Crop Z Range...: keep only a range of slices of a 3D volume, or
+        of every time step of a 4D time series - e.g. to cut the top or bottom off a square
+        column from Crop Center, or to choose where a cube starts.
+
+        Non-modal like Crop Center, so the user can scroll through the slices to find the
+        range; the crop is applied in _apply_z_range_crop when OK is clicked.
+        """
+        if self.crop_z_dialog is not None and self.crop_z_dialog.isVisible():
+            self.crop_z_dialog.raise_()
+            self.crop_z_dialog.activateWindow()
+            return
+
+        if self.current_image_data is None:
+            QMessageBox.warning(self, "No Image", "Please open an image first.")
+            return
+
+        # A 2D time series' first axis is time, and a 2D image has no Z axis at all.
+        if self.data_mode == 'time_series' or self._crop_volume().ndim != 3:
+            QMessageBox.information(
+                self, "Crop Z Range Not Available",
+                "Crop Z Range works on 3D volumes and 4D time series (a 3D volume per time step)."
+            )
+            return
+
+        n_slices, height, width = self._crop_volume().shape
+        if n_slices < 2:
+            QMessageBox.information(self, "Crop Z Range", "This volume has only one slice.")
+            return
+
+        self.crop_z_dialog = CropZRangeDialog(
+            n_slices, height, width, current_slice=lambda: self.current_slice_index, parent=self
+        )
+        # Same reason as for Crop Center: only apply the range to the image it was chosen for.
+        self._crop_z_image_ref = weakref.ref(self.current_image_data)
+        self.crop_z_dialog.accepted.connect(self._apply_z_range_crop)
+        self.crop_z_dialog.show()
+
+    def _apply_z_range_crop(self):
+        """Called when the (non-modal) Crop Z Range dialog is accepted."""
+        if self._crop_z_image_ref() is not self.current_image_data:
+            QMessageBox.warning(
+                self, "Image Changed",
+                "The image changed while the Crop Z Range dialog was open.\n\n"
+                "Please open Process > Cropping > Crop Z Range... again."
+            )
+            return
+
+        z_start, z_stop = self.crop_z_dialog.get_z_range()
+        _, height, width = self._crop_volume().shape
+        self._apply_crop(CropBox(z_start, z_stop, 0, height, 0, width), "Z range crop")
+
+    def open_preview_time_step_dialog(self):
+        """
+        Process > Cropping > Preview Time Step...: low-memory mode only. Load another time
+        step as the preview, with the series crop and foreground value applied - e.g. to
+        check that a crop chosen on the first time step still lies inside the sample at the
+        last one. Calculations and the export are not affected by which step is shown.
+        """
+        if self.data_mode != '4d_time_series_streaming':
+            QMessageBox.information(
+                self, "Preview Time Step",
+                "This is for time series imported in low-memory mode, where only one time step "
+                "is in memory.\n\nOtherwise every time step is loaded already - use the Time slider."
+            )
+            return
+
+        n_steps = len(self.current_volume_sources)
+        labels = self.stack_labels if self.stack_labels is not None else list(range(n_steps))
+        names = self.time_step_names if self.time_step_names is not None else [""] * n_steps
+        items = [f"{label}   ({name})" if name else str(label) for label, name in zip(labels, names)]
+
+        item, ok = QInputDialog.getItem(
+            self, "Preview Time Step",
+            "Time step to show (loaded with the current crop and binarization):",
+            items, self.preview_time_index, False,
+        )
+        if not ok:
+            return
+        t = items.index(item)
+
+        try:
+            loaded = self._load_volumes_with_progress(
+                [self.current_volume_sources[t]],
+                crop_box=self.series_crop_box, foreground_value=self.series_foreground_value,
+            )
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not load time step {labels[t]}:\n{e}")
+            return
+        if loaded is None:
+            self.status_bar.showMessage("Preview cancelled")
+            return
+
+        self.preview_time_index = t
+        self._finalize_loaded_image(
+            loaded[0], self._series_source_label(), data_mode=self.data_mode,
+            stack_labels=self.stack_labels, warn_if_not_binary=False, keep_series_settings=True,
+        )
+        self.status_bar.showMessage(f"Showing time step {labels[t]}")
 
 
     def open_smd_dialog(self):
@@ -2456,6 +3059,8 @@ class ImageViewer(QMainWindow):
                 signed_delta_omega=dialog.get_signed_delta_omega(),
                 stack_labels=self.stack_labels,
                 reverse = dialog.get_reverse_direction(),
+                # the series crop/binarization, applied to each volume as it loads
+                crop_box=self.series_crop_box, foreground_value=self.series_foreground_value,
             )
         else:
             self.evolution_thread = SliceEvolutionThread(
@@ -2597,7 +3202,9 @@ class ImageViewer(QMainWindow):
                 dialog.get_num_points(),
                 dialog.get_nbins(),
                 stack_labels= self.stack_labels,
-                reverse = dialog.get_reverse_direction()
+                reverse = dialog.get_reverse_direction(),
+                # the series crop/binarization, applied to each volume as it loads
+                crop_box=self.series_crop_box, foreground_value=self.series_foreground_value,
             )
 
         else:
@@ -2686,6 +3293,8 @@ class ImageViewer(QMainWindow):
                 dialog.get_resolution(),
                 stack_labels=self.stack_labels,
                 reverse=dialog.get_reverse_direction(),
+                # the series crop/binarization, applied to each volume as it loads
+                crop_box=self.series_crop_box, foreground_value=self.series_foreground_value,
             )
 
         else:

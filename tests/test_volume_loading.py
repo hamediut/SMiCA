@@ -7,8 +7,10 @@ import numpy as np
 import pytest
 import tifffile
 
+from src.micro_gui.processing.cropping import CropBox
 from src.micro_gui.utils.image_utils import (
     LAST_NUMBER,
+    binarize,
     distinct_values,
     list_slice_folders,
     list_tiff_files,
@@ -164,6 +166,69 @@ def test_load_volume_reads_both_storage_layouts(tmp_path):
         tifffile.imwrite(path, expected[z])
         slice_paths.append(str(path))
     np.testing.assert_array_equal(load_volume(slice_paths), expected)
+
+
+# --- cropping and binarizing while loading -------------------------------------------------
+
+def write_volume_slices(folder, volume):
+    """Write volume[z] as folder/z_<z>.tif; returns the paths in Z order."""
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for z in range(volume.shape[0]):
+        path = folder / f"z_{z}.tif"
+        tifffile.imwrite(path, volume[z])
+        paths.append(str(path))
+    return paths
+
+
+def test_load_volume_crops_slices_and_reads_only_the_z_range(tmp_path):
+    volume = np.arange(6 * 8 * 10, dtype=np.uint16).reshape(6, 8, 10)
+    paths = write_volume_slices(tmp_path, volume)
+    box = CropBox(z_start=2, z_stop=5, y_start=1, y_stop=7, x_start=3, x_stop=9)
+
+    # Slices outside the Z range must never be opened: replace them by paths that don't exist.
+    paths = ["missing_0.tif", "missing_1.tif"] + paths[2:5] + ["missing_5.tif"]
+    cropped = load_volume(paths, crop_box=box)
+
+    np.testing.assert_array_equal(cropped, volume[2:5, 1:7, 3:9])
+
+
+def test_load_volume_crops_a_multipage_tiff(tmp_path):
+    volume = np.arange(6 * 8 * 10, dtype=np.uint16).reshape(6, 8, 10)
+    path = tmp_path / "volume.tif"
+    tifffile.imwrite(path, volume, photometric='minisblack')
+    box = CropBox(z_start=1, z_stop=4, y_start=0, y_stop=8, x_start=2, x_stop=5)
+
+    cropped = load_volume(str(path), crop_box=box)
+
+    np.testing.assert_array_equal(cropped, volume[1:4, :, 2:5])
+    assert cropped.base is None  # a copy - the uncropped volume can be freed
+
+
+def test_load_volume_rejects_a_crop_that_does_not_fit(tmp_path):
+    paths = write_volume_slices(tmp_path, np.zeros((4, 8, 10), dtype=np.uint8))
+    with pytest.raises(ValueError, match="Z range"):
+        load_volume(paths, crop_box=CropBox(2, 6, 0, 8, 0, 10))   # only 4 slices
+    with pytest.raises(ValueError, match="doesn't fit"):
+        load_volume(paths, crop_box=CropBox(0, 4, 0, 8, 0, 11))   # 11 columns, only 10
+
+
+def test_load_volume_binarizes_after_cropping(tmp_path):
+    labels = np.random.default_rng(1).integers(1, 4, size=(5, 6, 7), dtype=np.uint8)  # 1, 2, 3
+    paths = write_volume_slices(tmp_path, labels)
+    box = CropBox(1, 4, 0, 6, 2, 7)
+
+    result = load_volume(paths, crop_box=box, foreground_value=2)
+
+    assert result.dtype == np.uint8
+    np.testing.assert_array_equal(result, (labels[1:4, :, 2:7] == 2).astype(np.uint8))
+
+
+def test_binarize_gives_uint8_zeros_and_ones():
+    image = np.array([[1, 2], [3, 2]], dtype=np.uint16)
+    result = binarize(image, 2)
+    assert result.dtype == np.uint8
+    np.testing.assert_array_equal(result, [[0, 1], [0, 1]])
 
 
 # --- distinct_values -------------------------------------------------------------------------

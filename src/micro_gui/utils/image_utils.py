@@ -151,7 +151,18 @@ def read_image_file(path):
         return np.array(img)
 
 
-def load_slice_stack(slice_paths, progress_callback=None, should_cancel=None):
+def _check_crop_fits(crop_box, shape_zyx, what):
+    """Raise a clear error if crop_box (a CropBox) doesn't fit a volume of this (Z, Y, X) shape -
+    numpy slicing would otherwise quietly return a smaller volume."""
+    if not crop_box.fits_in(shape_zyx):
+        raise ValueError(
+            f"The crop (Z {crop_box.z_start}-{crop_box.z_stop - 1}, Y {crop_box.y_start}-{crop_box.y_stop - 1}, "
+            f"X {crop_box.x_start}-{crop_box.x_stop - 1}) doesn't fit inside {what}, which is "
+            f"{shape_zyx[2]} x {shape_zyx[1]} x {shape_zyx[0]} (X x Y x Z)."
+        )
+
+
+def load_slice_stack(slice_paths, crop_box=None, progress_callback=None, should_cancel=None):
     """
     Read a list of single-page 2D image files, already in Z order, into one 3D
     (Z, Y, X) volume.
@@ -165,6 +176,10 @@ def load_slice_stack(slice_paths, progress_callback=None, should_cancel=None):
 
     Args:
         slice_paths: the slice files, in Z order.
+        crop_box: optional CropBox (processing/cropping.py), in the coordinates of the
+            full stack. Only the slice files inside its Z range are read at all, and each
+            is cropped in X/Y straight after reading - so memory only ever holds the
+            cropped volume.
         progress_callback, should_cancel: optional, see run_in_parallel - progress counts
             slices read.
 
@@ -172,25 +187,43 @@ def load_slice_stack(slice_paths, progress_callback=None, should_cancel=None):
         the (Z, Y, X) volume, or None if should_cancel() returned True.
 
     Raises:
-        ValueError: if a file isn't a 2D image, or not every slice has the same shape.
+        ValueError: if a file isn't a 2D image, not every slice has the same shape, or
+            the crop doesn't fit.
     """
-    first = read_image_file(slice_paths[0])
-    if first.ndim != 2:
+    n_slices_total = len(slice_paths)
+    if crop_box is not None:
+        # Z is checked before reading anything (X/Y once the first slice is read, below).
+        if not 0 <= crop_box.z_start < crop_box.z_stop <= n_slices_total:
+            raise ValueError(
+                f"The crop's Z range ({crop_box.z_start}-{crop_box.z_stop - 1}) doesn't fit inside "
+                f"the slice stack, which has {n_slices_total} slices."
+            )
+        slice_paths = slice_paths[crop_box.z_start:crop_box.z_stop]
+        yx = crop_box.slices(2)
+    else:
+        yx = (slice(None), slice(None))
+
+    first_full = read_image_file(slice_paths[0])
+    if first_full.ndim != 2:
         raise ValueError(
-            f"Expected 2D slice files, but {os.path.basename(slice_paths[0])} has shape {first.shape}"
+            f"Expected 2D slice files, but {os.path.basename(slice_paths[0])} has shape {first_full.shape}"
         )
+    full_shape = first_full.shape
+    if crop_box is not None:
+        _check_crop_fits(crop_box, (n_slices_total,) + full_shape, "the slice stack")
+    first = first_full[yx]
 
     volume = np.empty((len(slice_paths),) + first.shape, dtype=first.dtype)
     volume[0] = first
 
     def read_into_volume(z):
         slice_2d = read_image_file(slice_paths[z])
-        if slice_2d.shape != first.shape:
+        if slice_2d.shape != full_shape:
             raise ValueError(
                 f"Not all slices have the same shape: {os.path.basename(slice_paths[z])} is "
-                f"{slice_2d.shape}, but {os.path.basename(slice_paths[0])} is {first.shape}"
+                f"{slice_2d.shape}, but {os.path.basename(slice_paths[0])} is {full_shape}"
             )
-        volume[z] = slice_2d  # every thread writes its own slice, so they never overlap
+        volume[z] = slice_2d[yx]  # every thread writes its own slice, so they never overlap
 
     def on_progress(done, total):
         progress_callback(done + 1, total + 1)  # + 1: the first slice, read above
@@ -203,7 +236,17 @@ def load_slice_stack(slice_paths, progress_callback=None, should_cancel=None):
     return None if finished is None else volume
 
 
-def load_volume(source, progress_callback=None, should_cancel=None):
+def binarize(image, foreground_value):
+    """
+    Process > Binarize: pixels equal to `foreground_value` become 1, everything else 0,
+    as uint8. Needs one byte per voxel of extra memory, no more (the 0/1 comparison result
+    is reused as the output).
+    """
+    return (image == foreground_value).view(np.uint8)
+
+
+def load_volume(source, crop_box=None, foreground_value=None,
+                progress_callback=None, should_cancel=None):
     """
     Load the 3D volume of ONE time step of a 4D dataset.
 
@@ -215,15 +258,35 @@ def load_volume(source, progress_callback=None, should_cancel=None):
     Every place that loads a time step goes through this function, so it works the same
     for both storage layouts.
 
-    progress_callback and should_cancel (see run_in_parallel) are only used for a list of
-    slices; a multi-page TIFF is read in one go.
+    Args:
+        source: see above.
+        crop_box: optional CropBox to cut out of the volume, in the coordinates of the
+            full volume. For a list of slices only the slice files inside its Z range are
+            read (see load_slice_stack); a multi-page TIFF is read whole, then cropped.
+        foreground_value: optional - binarize after loading (see binarize()).
+        progress_callback, should_cancel: see run_in_parallel. Only used for a list of
+            slices; a multi-page TIFF is read in one go.
 
     Returns:
         the (Z, Y, X) volume, or None if should_cancel() returned True.
     """
     if isinstance(source, (str, os.PathLike)):
-        return load_multipage_tif(source)
-    return load_slice_stack(source, progress_callback=progress_callback, should_cancel=should_cancel)
+        volume = load_multipage_tif(source)
+        if crop_box is not None:
+            if volume.ndim != 3:
+                raise ValueError(f"Can't crop {os.path.basename(source)} in Z - it is not a 3D volume.")
+            _check_crop_fits(crop_box, volume.shape, os.path.basename(source))
+            # .copy(): a slice would keep the whole uncropped volume alive in memory
+            volume = volume[crop_box.slices(3)].copy()
+    else:
+        volume = load_slice_stack(source, crop_box=crop_box,
+                                  progress_callback=progress_callback, should_cancel=should_cancel)
+        if volume is None:
+            return None
+
+    if foreground_value is not None:
+        volume = binarize(volume, foreground_value)
+    return volume
 
 
 # ---------------------------------------------------------------------------------------
@@ -350,7 +413,13 @@ def _as_tiff_page(page):
     return page.view(np.uint8) if page.dtype == bool else page
 
 
-def save_tiff(file_path, image, progress_callback=None):
+# Deflate compression level used by save_tiff(compress=True): 1 (fastest) - 9 (smallest).
+# Measured on cropped segmented XCT data (3 labels): level 6 gave files ~20x smaller than
+# uncompressed, level 1 ~12x, both writing a 0.7 GB volume in about a second.
+DEFLATE_LEVEL = 6
+
+
+def save_tiff(file_path, image, progress_callback=None, compress=False):
     """
     Save a 2D (Y, X) image, or a 3D (Z, Y, X) volume, as ONE TIFF file.
 
@@ -364,6 +433,10 @@ def save_tiff(file_path, image, progress_callback=None):
         file_path: where to write the file (.tif / .tiff).
         image: 2D or 3D numpy array.
         progress_callback: optional f(pages_written, total_pages), called after each page.
+        compress: True compresses every page with Deflate ("zlib") - lossless, so every
+            value is kept exactly, and much smaller for segmented/label images. tifffile
+            reads it without extra packages (unlike LZW, which needs `imagecodecs`), and so
+            does Fiji/ImageJ.
     """
     if image.ndim not in (2, 3):
         raise ValueError(f"Expected a 2D image or a 3D volume, got an array with shape {image.shape}")
@@ -371,6 +444,27 @@ def save_tiff(file_path, image, progress_callback=None):
     pages = image[np.newaxis] if image.ndim == 2 else image  # a 2D image is a 1-page "volume"
     n_pages = pages.shape[0]
     bigtiff = image.nbytes > _BIGTIFF_THRESHOLD_BYTES
+
+    if compress:
+        # Compressed pages can't be appended with contiguous=True (below), so the pages are
+        # handed to tifffile as a generator instead - still one page at a time, and still
+        # written as ONE (Z, Y, X) image rather than Z separate ones.
+        def pages_to_write():
+            for z in range(n_pages):
+                if progress_callback is not None and z > 0:
+                    progress_callback(z, n_pages)  # page z - 1 is written once page z is asked for
+                yield _as_tiff_page(pages[z])
+
+        with tifffile.TiffWriter(long_path_safe(file_path), bigtiff=bigtiff) as tif:
+            tif.write(
+                pages_to_write(), shape=image.shape,
+                dtype=np.uint8 if image.dtype == bool else image.dtype,
+                photometric='minisblack',  # see the uncompressed branch below
+                compression='zlib', compressionargs={'level': DEFLATE_LEVEL},
+            )
+        if progress_callback is not None:
+            progress_callback(n_pages, n_pages)
+        return
 
     with tifffile.TiffWriter(long_path_safe(file_path), bigtiff=bigtiff) as tif:
         for z in range(n_pages):
