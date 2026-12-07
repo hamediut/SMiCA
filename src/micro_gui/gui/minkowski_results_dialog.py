@@ -24,7 +24,7 @@ class MinkowskiResultsDialog(QDialog):
         ('area', 'Area', 2),
         ('perimeter', 'Perimeter', 1),
         ('euler', 'Euler characteristic', None),
-        ('area_fraction', 'Area fraction', None),
+        ('area_fraction', 'Area fraction (phase fraction)', None),
         ('specific_perimeter', 'Specific perimeter', -1),
         ('specific_euler', 'Specific Euler characteristic', -2),
     ]
@@ -34,7 +34,7 @@ class MinkowskiResultsDialog(QDialog):
         ('surface_area', 'Surface area', 2),
         ('mean_curv', 'Mean curvature', 1),
         ('euler', 'Euler characteristic', None),
-        ('porosity', 'Porosity', None),
+        ('volume_fraction', 'Volume fraction (phase fraction)', None),
         ('specific_surface_area', 'Specific surface area', -1),
         ('specific_mean_curv', 'Specific mean curvature', -2),
         ('specific_euler', 'Specific Euler characteristic', -3),

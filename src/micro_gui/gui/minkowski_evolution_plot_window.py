@@ -18,23 +18,31 @@ from .plot_style import figure_size, save_figure
 class MinkowskiEvolutionPlotWindow(QMainWindow):
     """
     One tab per functional - raw value (left) and specific/density value
-    (right), both vs. slice/time index.
+    (right), both vs. slice/time index. The specific area (2D) / volume (3D) is
+    the area / volume fraction, i.e. the phase fraction of the foreground (see
+    minkowski_2d and minkowski_3d).
     """
 
     _TABS_2D = [
-        ('area', 'area_fraction', 'Area', 'Area Fraction', 2, None),
+        ('area', 'area_fraction', 'Area', 'Area Fraction (Phase Fraction)', 2, None),
         ('perimeter', 'specific_perimeter', 'Perimeter', 'Specific Perimeter', 1, -1),
         ('euler', 'specific_euler', 'Euler Characteristic', 'Specific Euler Characteristic', None, -2),
     ]
 
     _TABS_3D = [
-        ('volume', 'porosity', 'Volume', 'Porosity', 3, None),
+        ('volume', 'volume_fraction', 'Volume', 'Volume Fraction (Phase Fraction)', 3, None),
         ('surface_area', 'specific_surface_area', 'Surface Area', 'Specific Surface Area', 2, -1),
         ('mean_curv', 'specific_mean_curv', 'Mean Curvature', 'Specific Mean Curvature', 1, -2),
         ('euler', 'specific_euler', 'Euler Characteristic', 'Specific Euler Characteristic', None, -3),
     ]
 
     _SUPERSCRIPTS = {1: '', 2: '\u00b2', 3: '\u00b3', -1: '\u207b\u00b9', -2: '\u207b\u00b2', -3: '\u207b\u00b3'}
+
+    # CSV column names that differ from the result dict key (the others are the key itself)
+    _CSV_COLUMNS = {
+        'area_fraction': 'area_fraction (phase fraction)',
+        'volume_fraction': 'volume_fraction (phase fraction)',
+    }
 
 
     def __init__(self, slice_indices, results_list, unit: str, is_3d: bool, axis_label = "slice", parent = None):
@@ -66,7 +74,8 @@ class MinkowskiEvolutionPlotWindow(QMainWindow):
         self._create_menu()
 
     def _axis_label_with_unit(self, label, exponent):
-        """Build 'Surface Area (um^2)', or just 'Porosity' if exponent is None (dimensionless)."""
+        """Build 'Surface Area (um^2)', or just the label (e.g. 'Volume Fraction (Phase Fraction)')
+        if exponent is None (dimensionless)."""
         if exponent is None:
             return label
         return f"{label} ({self.unit}{self._SUPERSCRIPTS[exponent]})"
@@ -127,7 +136,8 @@ class MinkowskiEvolutionPlotWindow(QMainWindow):
     def export_csv(self):
         """Every functional gets exported together, one row per slice/time index -
         unlike ChordLengthEvolutionPlotWindow, every tab here shares the exact same
-        row shape (one dict per frame), so there's no need to branch on the active tab."""
+        row shape (one dict per frame), so there's no need to branch on the active tab.
+        Columns are named after the result keys (see _CSV_COLUMNS for the exceptions)."""
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Export CSV", suggested_save_path(f"minkowski_{self.axis_label}_evolution"),
             "CSV Files (*.csv);;All Files (*)"
@@ -141,7 +151,7 @@ class MinkowskiEvolutionPlotWindow(QMainWindow):
         try:
             with open(file_path, 'w', newline='', encoding='utf-8') as csvfile:
                 writer = csv.writer(csvfile, delimiter=';')
-                writer.writerow([self.axis_label] + keys)
+                writer.writerow([self.axis_label] + [self._CSV_COLUMNS.get(k, k) for k in keys])
                 for idx, result in zip(self.slice_indices, self.results_list):
                     writer.writerow([idx] + [np.round(result[k], 6) for k in keys])
             remember_save_dir(file_path)

@@ -49,9 +49,9 @@ A GUI application for analyzing microstructure images using correlation function
 
 ### Minkowski Functionals
 
-- 2D: area, perimeter, Euler characteristic (plus area fraction, specific perimeter, specific Euler characteristic).
-- 3D: volume, surface area, mean curvature, Euler characteristic (plus porosity, specific surface area, specific mean curvature, specific Euler characteristic).
-- Computed via [QuantImPy](https://github.com/boeleman/quantimpy), with the library's internal Mecke-normalization constants corrected back out so the reported values are the true physical/topological quantities (matching the classical integral-geometry definitions), not QuantImPy's raw normalized output.
+- 2D: area, perimeter, Euler characteristic (plus area fraction - the phase fraction of the foreground - specific perimeter, specific Euler characteristic).
+- 3D: volume, surface area, mean curvature, Euler characteristic (plus volume fraction - the phase fraction of the foreground, i.e. the porosity when the foreground is the pore space - specific surface area, specific mean curvature, specific Euler characteristic).
+- Computed via [QuantImPy](https://github.com/boeleman/quantimpy), with the library's internal Mecke-normalization constants corrected back out so the reported values are the true physical/topological quantities (matching the classical integral-geometry definitions), not QuantImPy's raw normalized output. The area/volume is the count of foreground pixels/voxels (QuantImPy leaves out the last row and column), so the area and volume fractions equal the phase fraction.
 - Single-image results in a table with CSV export, or evolution across a 2D/3D time series or 4D dataset (same low-memory streaming support as above).
 
 ### Connected Components & Shape Measurements
@@ -307,6 +307,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
   - REV/RES results: `Export Data as CSV` for the tab shown, S2 or F2 (whole image, mean and standard deviation per size)
   - Scaled C2 is now C2(r)/C2(0) (was C2(r)/S2(r)), consistent with the other scaled curves
   - Faster check of whether an image is binary
+  - Minkowski functionals: area/volume now count every foreground pixel/voxel (the last row, column and slice were left out), so the area and volume fractions equal the phase fraction; both are labelled "(phase fraction)" in the table, plot and CSV, and the 3D "porosity" is now called "volume fraction"
 - **v0.3.0** (2026-11) - Connected components, cropping and saving images
   - Connected components analysis (2D/3D) with shape measurements, a color view, and a results table that can be sorted, plotted as histograms, and used to delete components
   - `Process > Cropping > Crop Center`: largest box that lies inside a cylindrical sample
