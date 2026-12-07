@@ -12,23 +12,25 @@ A GUI application for analyzing microstructure images using correlation function
 
 - **Single 2D/3D images**: open a binary TIF/TIFF file directly (multi-page TIFF = 3D volume).
 - **3D volume from Z-slice folder**: assemble one 3D volume from a folder of 2D slice files.
-- **Time series / 4D datasets from a folder**: each time step can be a single 2D slice or a full 3D volume, sorted by a number extracted from the filenames (with a range/select picker).
-- **Low-memory streaming mode**: for datasets with many large 3D volumes (e.g. dozens of XCT volumes) that don't fit in RAM as one 4D array, only the file paths are kept and volumes are loaded, processed, and discarded one at a time - peak memory stays at "one volume's worth" regardless of how many time steps there are.
+- **Time series / 4D datasets from a folder**: each time step can be a single 2D slice, a full 3D volume (one multi-page TIFF), or a subfolder of 2D slices (one subfolder per time step), sorted by a number extracted from the file or subfolder names (with a range/select picker). Folders are listed and slice files read in parallel, so large datasets on slow network drives open much faster.
+- **Low-memory streaming mode**: for datasets with many large 3D volumes (e.g. dozens of XCT volumes) that don't fit in RAM as one 4D array, only the file paths are kept and volumes are loaded, processed, and discarded one at a time - peak memory stays at "one volume's worth" regardless of how many time steps there are. A crop and binarization chosen on the preview (the first time step) are applied to every volume as it is loaded, and `Preview Time Step` shows any other time step with them applied.
 - **Interactive viewer**: slice/time sliders for 3D and 4D data, real-time pixel value on hover, coordinate tracking.
 - **Long file paths**: images in deeply nested folders (paths over Windows' 260-character limit) load normally.
 
 ### Image Processing & Saving
 
 - **Binarize**: pick the pixel value of the phase of interest; it becomes the foreground (1) and everything else the background (0).
-- **Crop Center**: crops the largest box around the center of a cylindrical sample that lies completely inside the sample, removing the air around it. You choose the exterior (air) value, a cube or a square column, and an optional safety margin. Pores inside the sample with the same value as the air are kept, and for 3D volumes the box fits every slice, even when the sample shifts between slices or isn't perfectly round. The settings dialog doesn't block the viewer, so pixel values can still be checked by hovering over the image.
-- **Save As**: save the image currently in the viewer, e.g. after binarizing or cropping:
+- **Crop Center**: crops the largest box around the center of a cylindrical sample that lies completely inside the sample, removing the air around it. You choose the exterior (air) value, a cube or a square column, and an optional safety margin. Pores inside the sample with the same value as the air are kept, and for 3D volumes the box fits every slice, even when the sample shifts between slices or isn't perfectly round. Works on 2D images, 3D volumes and 4D time series (the box found on the time step shown is cut from every time step). The settings dialog doesn't block the viewer, so pixel values can still be checked by hovering over the image.
+- **Crop Box**: choose the box to keep by hand - in X/Y a square centered in the image (only its side is chosen) or any box, typed in or drawn on the image with the mouse (drag inside it to move it, drag its edges and corners to resize it), and for volumes a range of Z slices, optionally a cube. The box is shown on the image while choosing. Works on 2D images, 2D time series (X/Y only), 3D volumes and 4D time series.
+- **Save As**: save the image currently in the viewer, e.g. after binarizing or cropping, as losslessly compressed (Deflate) TIFFs - every value is kept, and segmented images become many times smaller:
   - *Image Sequence*: one TIFF file per slice in a chosen folder. Slices keep their original file names (or `<name>_0000.tif`, ... for a volume opened from one multi-page TIFF), so each slice keeps its original slice number, also after cropping.
   - *Single Image*: one TIFF file - a multi-page TIFF for a 3D volume.
+  - *Time Series*: for a 4D time series, one multi-page TIFF per time step, named after its subfolder or file, cropped (and binarized, if it was) - only the slices inside the crop are read. Meant for large datasets: read them once, then work from compact local files (import the folder again with "a full 3D volume" per time step). An export can be cancelled and continued later; an `export_info.json` records how the files were made.
 
 ### Statistical Microstructure Descriptors (SMDs)
 
 - Two-point correlation function (S2) and its scaled form (F2), in 2D and 3D.
-- Two-point cluster function (C2), in 2D and 3D.
+- Two-point cluster function (C2), in 2D and 3D, scaled as C2(r)/C2(0) like the lineal-path function.
 - Additional 2D polytope functions: P3H, P3V (triangles), P4 (square), P6 (hexagon).
 - Lineal-path function (L), in 2D and 3D.
 - S2 follows the standard periodic convention (Torquato 2002) everywhere it is used - SMDs, REV/RES and chord length - and works on non-square images.
@@ -43,6 +45,7 @@ A GUI application for analyzing microstructure images using correlation function
 ### Representative Elementary Volume/Size (REV/RES)
 
 - REV (3D) / RES (2D) analysis using S2 and F2 across randomly sampled sub-volumes, following [Amiri et al., 2024](https://doi.org/10.1029/2024JH000178).
+- The curves of the whole image and of every sub-volume size (mean and standard deviation over the random samples) can be exported as CSV - S2 or F2, whichever tab is shown.
 
 ### Minkowski Functionals
 
@@ -162,7 +165,7 @@ This is what you'd use while actively editing the source in an editor like VS Co
 1. **Load data** (`File` menu):
    - `Import Single 2D/3D Image` (`Ctrl+O`) - one TIF/TIFF file (a multi-page TIFF is a 3D volume).
    - `Import Single 3D Volume (from Z-Slice Files)` - assemble one volume from a folder of 2D slices.
-   - `Import Time Series/4D Dataset (2D or 3D per step)` - a folder of multiple time steps; check "Low-memory mode" if you have many large 3D volumes that won't fit in RAM at once.
+   - `Import Time Series/4D Dataset (2D or 3D per step)` - a folder of multiple time steps: 2D slice files, 3D volume files, or one subfolder of 2D slices per time step (picked automatically when the folder only holds subfolders); check "Low-memory mode" if you have many large 3D volumes that won't fit in RAM at once.
    - For 3D/4D data, use the slice/time sliders to navigate.
 
    <img src="docs/Screenshot_MainWindow.png" width="700" alt="Main window with an image loaded">
@@ -170,6 +173,8 @@ This is what you'd use while actively editing the source in an editor like VS Co
 2. **Prepare the image** (`Process` menu):
    - `Binarize` - pick which pixel value is the foreground; everything else becomes background. Needed for multi-label (segmented) images before running the analyses.
    - `Cropping > Crop Center...` - for a cylindrical sample surrounded by air, crop the largest box that lies inside the sample. Shows the box it found and asks before cropping.
+   - `Cropping > Crop Box (X, Y and Z)...` - crop by hand: a centered square or any box (typed in, or drawn on the image with `Draw rectangle`), plus a range of Z slices for volumes.
+   - `Cropping > Preview Time Step...` - for a low-memory time series: show another time step with the crop and binarization applied, e.g. to check the crop still fits the sample there.
 
 3. **Run an analysis**:
    - `SMDs > Calculate SMDs` (or `Calculate Slice Evolution` for a stack) - select which functions to compute.
@@ -190,7 +195,7 @@ This is what you'd use while actively editing the source in an editor like VS Co
 
 4. **Export results**: every plot window has `File > Save Plot as Image` and `File > Export Data as CSV`; the Minkowski and connected-components results tables have their own `Save to CSV...` button.
 
-5. **Save the processed image** (`File > Save As`): `Image Sequence` (one TIFF per slice, keeping the original slice names) or `Single Image` (one TIFF, multi-page for a 3D volume).
+5. **Save the processed image** (`File > Save As`, losslessly compressed TIFFs): `Image Sequence` (one TIFF per slice, keeping the original slice names), `Single Image` (one TIFF, multi-page for a 3D volume), or `Time Series` for a 4D time series (one TIFF per time step, with the crop applied).
 
 
 ## Project Structure
@@ -203,7 +208,7 @@ SMiCA/
 │       ├── gui/             # Main window, menus, and one settings-dialog/plot-window pair per analysis
 │       ├── analysis/        # Analysis algorithms, no Qt dependency (SMDs, chord length, REV/RES, Minkowski functionals, connected components)
 │       ├── processing/      # Image processing, no Qt dependency (cropping)
-│       └── utils/           # Image loading/saving utilities
+│       └── utils/           # Image loading/saving utilities, and the 4D time series export
 ├── tests/                   # Unit tests
 ├── notebooks/               # Validation/comparison notebooks
 ├── cpp_poly/                # Reference C++ implementation used to validate the Python/Numba polytope functions
@@ -293,6 +298,15 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Version History
 
+- **Unreleased** - Large 4D datasets, manual cropping, compressed saving
+  - Import time series where each time step is a subfolder of 2D slices; folders listed and slices read in parallel (much faster on network drives), with progress and Cancel while loading
+  - `Process > Cropping > Crop Box`: centered square or any box in X/Y (typed or drawn on the image), Z range or cube for volumes - for 2D images, 2D/4D time series and 3D volumes
+  - Crop Center, Crop Box and Binarize for 4D time series - in low-memory mode they're applied to every volume as it loads; `Preview Time Step` to check another time step
+  - `File > Save As > Time Series`: one TIFF per time step with the crop applied, can be cancelled and continued
+  - Every `Save As` writes losslessly compressed (Deflate) TIFFs
+  - REV/RES results: `Export Data as CSV` for the tab shown, S2 or F2 (whole image, mean and standard deviation per size)
+  - Scaled C2 is now C2(r)/C2(0) (was C2(r)/S2(r)), consistent with the other scaled curves
+  - Faster check of whether an image is binary
 - **v0.3.0** (2026-11) - Connected components, cropping and saving images
   - Connected components analysis (2D/3D) with shape measurements, a color view, and a results table that can be sorted, plotted as histograms, and used to delete components
   - `Process > Cropping > Crop Center`: largest box that lies inside a cylindrical sample

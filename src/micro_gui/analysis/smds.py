@@ -1393,11 +1393,12 @@ def calculate_L_3d(image_data: np.ndarray) -> np.ndarray:
     with the same native periodic convention. Does NOT require a cubic volume - see
     compute_L_native_periodic_3d().
 
-    Unlike C2, L(r) decays to 0 as r grows for any structure that isn't 100% foreground (an
-    entire line segment fully inside the foreground phase becomes vanishingly likely once r
-    exceeds the largest chord in the material) - it does NOT level off at a nonzero value the
-    way S2 (at phi^2) or C2 (for a percolating structure) can, so its scaled curve is
-    scale_by_initial_value() (L(r)/L(0)), the same scaling the 2D L uses.
+    L(r) decays to 0 as r grows for any structure that isn't 100% foreground (an entire line
+    segment fully inside the foreground phase becomes vanishingly likely once r exceeds the
+    largest chord in the material) - it never levels off at a nonzero value the way S2 (at
+    phi^2) or C2 (for a percolating structure) can. Its scaled curve is
+    scale_by_initial_value() (L(r)/L(0)), the same scaling as the 2D L and as C2, so it
+    always goes from 1 to 0.
 
     Args:
         image_data: 3D binary image array (values should be 0 and 1)

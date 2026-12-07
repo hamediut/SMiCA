@@ -708,7 +708,7 @@ class CropCenterThread(QThread):
     run directly on the GUI thread.
 
     Only FINDS the box. Cutting it out is instant and happens back on the GUI thread
-    (ImageViewer._apply_center_crop), after the user has confirmed it.
+    (ImageViewer._apply_crop), after the user has confirmed it.
     """
 
     finished = Signal(object)    # Emits the CropBox
@@ -747,6 +747,9 @@ class SaveImageThread(QThread):
           or a multi-page TIFF for a volume (see save_tiff in utils/image_utils.py).
         - file_names is a list: save one TIFF per slice into `destination` (a folder),
           slice z under file_names[z] (see save_tiff_sequence).
+
+    Both write losslessly compressed (Deflate) TIFFs: every value is kept exactly, and
+    segmented images become many times smaller.
     """
 
     finished = Signal(str)       # Emits `destination` once everything is written
@@ -1030,7 +1033,8 @@ class ImageViewer(QMainWindow):
         file_menu.addSeparator()
 
         # Save As submenu - saves whatever is in the viewer now, including the result of
-        # Binarize, Crop Center or a connected-components filter.
+        # Binarize, a crop (Process > Cropping) or a connected-components filter - as
+        # losslessly compressed TIFFs.
         save_as_menu = file_menu.addMenu("Save &As")
 
         save_sequence_action = save_as_menu.addAction("Image &Sequence (one TIFF per slice)...")
@@ -1065,7 +1069,9 @@ class ImageViewer(QMainWindow):
         binarize_action.setStatusTip("Select a pixel value to become the foreground (1); everything else becomes background (0)")
         binarize_action.triggered.connect(self.open_binarize_dialog)
 
-        # Cropping submenu - room for more cropping tools (e.g. a manual box) later
+        # Cropping submenu: Crop Center (box found automatically inside a cylindrical sample),
+        # Crop Box (chosen by hand in X/Y and Z), and Preview Time Step to check a crop on
+        # another time step of a low-memory time series.
         cropping_menu = process_menu.addMenu("&Cropping")
 
         crop_center_action = cropping_menu.addAction("Crop &Center...")
@@ -1264,7 +1270,10 @@ class ImageViewer(QMainWindow):
         return QPixmap.fromImage(q_image)
 
     def display_current_slice(self):
-        """Display the current slice of the image."""
+        """
+        Display the current slice of the image - and, while the Crop Box dialog is open,
+        redraw its box on it (dashed when this slice is outside the box's Z range).
+        """
         if self.current_image_data is None:
             return
 
@@ -1773,7 +1782,8 @@ class ImageViewer(QMainWindow):
     def save_as_single_image(self):
         """
         File > Save As > Single Image: save the current image as ONE TIFF file - a plain
-        TIFF for a 2D image, a multi-page TIFF (one page per slice) for a 3D volume.
+        TIFF for a 2D image, a multi-page TIFF (one page per slice) for a 3D volume -
+        compressed losslessly (Deflate, see SaveImageThread).
         """
         if not self._can_save_current_image():
             return
@@ -1797,8 +1807,9 @@ class ImageViewer(QMainWindow):
 
     def save_as_image_sequence(self):
         """
-        File > Save As > Image Sequence: save every slice of the current 3D array as its
-        own TIFF file in a folder the user picks.
+        File > Save As > Image Sequence: save every slice of the current 3D array - the Z
+        slices of a volume, or the time steps of a 2D time series - as its own TIFF file
+        in a folder the user picks, compressed losslessly (Deflate, see SaveImageThread).
 
         Each slice is saved under its name from self.slice_file_names: the original slice
         file's name for a folder import (so the slice number in it is kept, also after a
@@ -2391,7 +2402,8 @@ class ImageViewer(QMainWindow):
         """
         The 2D image or 3D volume the crop tools look at: the current image - or, for a 4D
         time series in memory, the time step shown. (The box found on it is then cut from
-        every time step, see _apply_crop.)
+        every time step, see _apply_crop.) A 2D time series, whose first axis is time
+        rather than Z, is handled separately - see _crop_dims and _apply_crop.
         """
         if self.data_mode == '4d_time_series':
             return self.current_image_data[self.current_time_index]
