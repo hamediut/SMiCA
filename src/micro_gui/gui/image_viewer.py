@@ -70,11 +70,8 @@ from .measurements_settings_dialog import MeasurementsSettingsDialog
 from .connected_components_settings_dialog import ConnectedComponentsSettingsDialog
 
 # cropping
-from .crop_center_dialog import CropCenterDialog
 from .crop_box_dialog import CropBoxDialog
-from ..processing.cropping import (
-    CropBox, combine_crop_boxes, crop_image, exterior_value_candidates, find_center_crop_box
-)
+from ..processing.cropping import CropBox, combine_crop_boxes, crop_image
 
 ## caclulation threads for background processing, so GUI remains responsive
 
@@ -700,43 +697,6 @@ class SliceEvolutionStreamingThread(QThread):
         except Exception as e:
             self.error.emit(str(e))
 
-class CropCenterThread(QThread):
-    """
-    Thread that finds the center crop box (see find_center_crop_box in
-    processing/cropping.py) in the background. It labels the exterior in every slice,
-    which takes several seconds on a large volume - long enough to freeze the UI if
-    run directly on the GUI thread.
-
-    Only FINDS the box. Cutting it out is instant and happens back on the GUI thread
-    (ImageViewer._apply_crop), after the user has confirmed it.
-    """
-
-    finished = Signal(object)    # Emits the CropBox
-    error = Signal(str)
-    progress = Signal(int, int)  # (completed, total) - slices searched for the sample so far
-
-    def __init__(self, image_data: np.ndarray, exterior_value, make_cube: bool, margin: int):
-        super().__init__()
-        self.image_data = image_data
-        self.exterior_value = exterior_value
-        self.make_cube = make_cube
-        self.margin = margin
-
-    def run(self):
-        try:
-            box = find_center_crop_box(
-                self.image_data,
-                self.exterior_value,
-                make_cube=self.make_cube,
-                margin=self.margin,
-                # emit() can be called from this worker thread; Qt delivers the
-                # signal to the GUI thread, which updates the progress bar.
-                progress_callback=self.progress.emit,
-            )
-            self.finished.emit(box)
-        except Exception as e:
-            self.error.emit(str(e))
-
 class SaveImageThread(QThread):
     """
     Thread that writes the current image to disk for File > Save As, so saving a large
@@ -925,12 +885,6 @@ class ImageViewer(QMainWindow):
         # updated without recomputing it (see _set_title).
         self._title_dims: str = ""
 
-        # Crop Center: the open (non-modal) settings dialog and the background search, if any.
-        self.crop_center_dialog: Optional[CropCenterDialog] = None
-        self.crop_thread: Optional[CropCenterThread] = None
-        # The image a running center crop search was started for - its result is only
-        # applied if that image is still the one shown.
-        self._crop_search_image: Optional[np.ndarray] = None
         # Crop Box: the open (non-modal) settings dialog, if any.
         self.crop_box_dialog: Optional[CropBoxDialog] = None
 
@@ -1069,17 +1023,9 @@ class ImageViewer(QMainWindow):
         binarize_action.setStatusTip("Select a pixel value to become the foreground (1); everything else becomes background (0)")
         binarize_action.triggered.connect(self.open_binarize_dialog)
 
-        # Cropping submenu: Crop Center (box found automatically inside a cylindrical sample),
-        # Crop Box (chosen by hand in X/Y and Z), and Preview Time Step to check a crop on
-        # another time step of a low-memory time series.
+        # Cropping submenu: Crop Box (chosen by hand in X/Y and Z - every kind of data), and
+        # Preview Time Step to check a crop on another time step of a low-memory time series.
         cropping_menu = process_menu.addMenu("&Cropping")
-
-        crop_center_action = cropping_menu.addAction("Crop &Center...")
-        crop_center_action.setStatusTip(
-            "Crop the largest box around the center of a cylindrical sample that lies "
-            "completely inside the sample, removing the exterior (air) around it"
-        )
-        crop_center_action.triggered.connect(self.open_crop_center_dialog)
 
         crop_box_action = cropping_menu.addAction("Crop &Box (X, Y and Z)...")
         crop_box_action.setStatusTip(
@@ -2220,204 +2166,16 @@ class ImageViewer(QMainWindow):
                         "when it is loaded for a calculation.")
         QMessageBox.information(self, "Binarization Complete", message)
 
-    def open_crop_center_dialog(self):
-        """
-        Process > Cropping > Crop Center...: open the crop settings dialog.
-
-        The dialog is non-modal (like Binarize), so the user can keep hovering over the
-        image to check pixel values - e.g. to see which value the air has - while it is
-        open. This method therefore returns straight away; clicking OK calls
-        _start_center_crop_search, and the image is only cropped in
-        on_crop_center_finished, after the user has seen and confirmed the box.
-        """
-
-        # Only one Crop Center dialog at a time - clicking the menu again just brings the
-        # open one to the front.
-        if self.crop_center_dialog is not None and self.crop_center_dialog.isVisible():
-            self.crop_center_dialog.raise_()
-            self.crop_center_dialog.activateWindow()
-            return
-
-        if self.current_image_data is None:
-            QMessageBox.warning(self, "No Image", "Please open an image first.")
-            return
-
-        # In a 2D time series the first axis is time, not Z - one box over it would mix up
-        # time steps and slices.
-        if self.data_mode == 'time_series':
-            QMessageBox.information(
-                self, "Crop Center Not Available",
-                "Crop Center works on 2D images, 3D volumes and 4D time series (a 3D volume "
-                "per time step).\n\nTime series of 2D images aren't supported."
-            )
-            return
-
-        volume = self._crop_volume()
-        is_3d = volume.ndim == 3
-
-        # Only values found along the image edges can be the air around the sample, so
-        # the dialog offers just those (most common first) instead of every value.
-        # Kept on self - with show() instead of exec() this method returns immediately, and
-        # Python would otherwise garbage-collect the dialog while it is still on screen.
-        self.crop_center_dialog = CropCenterDialog(
-            exterior_value_candidates(volume), is_3d=is_3d, parent=self
-        )
-
-        # Remember which image the dialog was opened for (checked when OK is clicked). A
-        # weak reference doesn't keep that image alive by itself, so a large volume can
-        # still be freed if another image replaces it while the dialog is open.
-        self._crop_dialog_image_ref = weakref.ref(self.current_image_data)
-
-        self.crop_center_dialog.accepted.connect(self._start_center_crop_search)
-        self.crop_center_dialog.show()
-
-    def _start_center_crop_search(self):
-        """Called when the (non-modal) Crop Center dialog is accepted - starts the box search
-        in a background thread."""
-
-        # The main window stays usable while the dialog is open, so another image may have
-        # been loaded or binarized in the meantime. The dialog's exterior values describe
-        # the image it was opened for, so don't apply them to a different one.
-        if self._crop_dialog_image_ref() is not self.current_image_data:
-            QMessageBox.warning(
-                self, "Image Changed",
-                "The image changed while the Crop Center dialog was open.\n\n"
-                "Please open Process > Cropping > Crop Center... again."
-            )
-            return
-
-        # Replacing self.crop_thread while the previous search is still busy would destroy
-        # a running QThread, which crashes the application.
-        if self.crop_thread is not None and self.crop_thread.isRunning():
-            QMessageBox.information(
-                self, "Crop Center",
-                "A center crop search is already running - please wait for it to finish."
-            )
-            return
-
-        dialog = self.crop_center_dialog
-        volume = self._crop_volume()
-        is_3d = volume.ndim == 3
-
-        # Progress = slices searched for the sample (the slow first step of the box search)
-        total = volume.shape[0] if is_3d else 1
-
-        # Determinate progress bar, driven by the shared on_evolution_progress handler,
-        # which also shows the estimated remaining time in the status bar.
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setMaximum(total)
-        self.progress_bar.setValue(0)
-        self._evolution_start_time = time.perf_counter()
-        self._evolution_description = "Finding center crop"
-        self.status_bar.showMessage(f"{self._evolution_description}: 0/{total}")
-        QApplication.processEvents()
-
-        # The box is searched in `volume`, but it is applied to the image as a whole (every
-        # time step of a 4D series) - remember which image that is.
-        self._crop_search_image = self.current_image_data
-        self.crop_thread = CropCenterThread(
-            volume,
-            exterior_value=dialog.get_exterior_value(),
-            make_cube=dialog.get_make_cube(),
-            margin=dialog.get_margin(),
-        )
-        self.crop_thread.progress.connect(self.on_evolution_progress)
-        self.crop_thread.finished.connect(self.on_crop_center_finished)
-        self.crop_thread.error.connect(self.on_crop_center_error)
-        self.crop_thread.start()
-
-    def on_crop_center_finished(self, box: CropBox):
-        """Show the box that was found and, if the user confirms, crop the image to it."""
-
-        self.progress_bar.setVisible(False)
-        self.progress_bar.setMaximum(0)  # restore indeterminate default for other calculations
-
-        # The box belongs to the image it was computed on. If the user loaded or binarized
-        # another image while the search was running, don't apply it to that one.
-        image = self.crop_thread.image_data  # the volume searched (one time step of a 4D series)
-        target = self._crop_search_image
-        # The thread object stays around on self; drop the references so the full-size
-        # original can be freed once the cropped copy replaces it.
-        self.crop_thread.image_data = None
-        self._crop_search_image = None
-        if target is not self.current_image_data:
-            self.status_bar.showMessage("Center crop discarded - the image changed while it was being computed")
-            return
-
-        is_3d = image.ndim == 3
-        depth, height, width = box.size_zyx
-
-        # Too small to be useful - and a (Z, Y, 3)-shaped volume would also be mistaken
-        # for an RGB image by _finalize_loaded_image and collapsed to 2D.
-        if min(height, width) < 5 or (is_3d and depth < 5):
-            size = f"{width} x {height} x {depth}" if is_3d else f"{width} x {height}"
-            QMessageBox.warning(
-                self, "Crop Too Small",
-                f"The largest box inside the sample is only {size} pixels.\n\n"
-                "Check that the right exterior value was chosen, or reduce the safety margin."
-            )
-            self.status_bar.showMessage("Center crop cancelled - box too small")
-            return
-
-        # Ranges are shown inclusive ("120 - 379"), matching the pixel positions shown
-        # when hovering over the image - box.x_stop itself is exclusive, like Python slicing.
-        ranges = [
-            f"X: {box.x_start} - {box.x_stop - 1}   ({width} px)",
-            f"Y: {box.y_start} - {box.y_stop - 1}   ({height} px)",
-        ]
-        if is_3d:
-            ranges.append(f"Z: {box.z_start} - {box.z_stop - 1}   ({depth} slices)")
-            new_size = f"{width} x {height} x {depth} (X x Y x Z)"
-            old_size = f"{image.shape[2]} x {image.shape[1]} x {image.shape[0]}"
-        else:
-            new_size = f"{width} x {height} (X x Y)"
-            old_size = f"{image.shape[1]} x {image.shape[0]}"
-
-        reply = QMessageBox.question(
-            self,
-            "Crop Center",
-            "Largest box around the center that lies inside the sample:\n\n"
-            + "\n".join(ranges) + "\n\n"
-            f"New size: {new_size}, was {old_size}.\n\n"
-            + self._crop_effect_text() + " Crop now?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
-            self.status_bar.showMessage("Center crop cancelled")
-            return
-
-        self._apply_crop(box, "center crop")
-
-    def on_crop_center_error(self, error_msg: str):
-        """Handle an error while searching for the center crop box."""
-
-        self.crop_thread.image_data = None  # same reason as in on_crop_center_finished
-        self._crop_search_image = None
-        self.progress_bar.setVisible(False)
-        self.progress_bar.setMaximum(0)
-        QMessageBox.critical(self, "Crop Center Error", f"Could not find a center crop:\n{error_msg}")
-        self.status_bar.showMessage(f"Error: {error_msg}")
-
     def _crop_volume(self) -> np.ndarray:
         """
-        The 2D image or 3D volume the crop tools look at: the current image - or, for a 4D
-        time series in memory, the time step shown. (The box found on it is then cut from
+        The 2D image or 3D volume Crop Box is chosen on: the current image - or, for a 4D
+        time series in memory, the time step shown. (The box chosen on it is then cut from
         every time step, see _apply_crop.) A 2D time series, whose first axis is time
         rather than Z, is handled separately - see _crop_dims and _apply_crop.
         """
         if self.data_mode == '4d_time_series':
             return self.current_image_data[self.current_time_index]
         return self.current_image_data
-
-    def _crop_effect_text(self) -> str:
-        """What a crop will change, for the confirmation messages - depends on the kind of data."""
-        if self.data_mode == '4d_time_series_streaming':
-            return ("This crops the preview now, and every time step the same way when it is "
-                    "loaded for a calculation or File > Save As > Time Series (the files on disk "
-                    "are not changed).")
-        if self.data_mode == '4d_time_series':
-            return "This crops every time step in the viewer the same way (the files on disk are not changed)."
-        return "This replaces the image in the viewer (the file on disk is not changed)."
 
     def _apply_crop(self, box: CropBox, description: str):
         """
@@ -2429,7 +2187,8 @@ class ImageViewer(QMainWindow):
         the preview, with the box recorded (series_crop_box, in the coordinates of the
         original volumes) so every other time step is cropped the same way as it is loaded.
 
-        description: what kind of crop this is, e.g. "center crop" - shown in the title.
+        description: what kind of crop this is, e.g. "box crop" - shown in the title and
+            the status bar.
         """
         is_series = self.data_mode in ('4d_time_series', '4d_time_series_streaming')
 
@@ -2444,11 +2203,11 @@ class ImageViewer(QMainWindow):
 
         if is_series:
             # Combined with any earlier crop, so the recorded box always refers to the
-            # original volumes - e.g. a Z range chosen after a center crop.
+            # original volumes - e.g. a Z range chosen after an earlier crop in X/Y.
             self.series_crop_box = combine_crop_boxes(self.series_crop_box, box)
             source_label = self._series_source_label()
         else:
-            # Shown in the window title, e.g. "sample.tif (center crop)".
+            # Shown in the window title, e.g. "sample.tif (box crop)".
             base_name = os.path.basename(self.current_file_path) if self.current_file_path else "image"
             source_label = f"{base_name} ({description})"
 
@@ -2497,7 +2256,7 @@ class ImageViewer(QMainWindow):
         Z slices. Works on every kind of data; for a time series the same box is cut from
         every time step (see _apply_crop).
 
-        Non-modal like Crop Center, so the user can scroll through the slices and draw on the
+        Non-modal like Binarize, so the user can scroll through the slices and draw on the
         image while it is open. The box is shown on the image meanwhile (_update_crop_overlay),
         and applied in _apply_box_crop when OK is clicked.
         """
@@ -2518,7 +2277,10 @@ class ImageViewer(QMainWindow):
             height, width, n_slices, current_slice=lambda: self.current_slice_index, parent=self
         )
         self.crop_box_dialog = dialog
-        # Same reason as for Crop Center: only apply the box to the image it was chosen for.
+        # Remember which image the box is chosen for (checked when OK is clicked): the main
+        # window stays usable while the dialog is open, so another image may be loaded or
+        # binarized meanwhile, and the box must not be applied to that one. A weak reference
+        # doesn't keep the image alive by itself, so a large volume can still be freed.
         self._crop_box_image_ref = weakref.ref(self.current_image_data)
 
         # The dialog and the rectangle on the image follow each other: changing the numbers

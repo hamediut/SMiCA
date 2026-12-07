@@ -20,8 +20,7 @@ A GUI application for analyzing microstructure images using correlation function
 ### Image Processing & Saving
 
 - **Binarize**: pick the pixel value of the phase of interest; it becomes the foreground (1) and everything else the background (0).
-- **Crop Center**: crops the largest box around the center of a cylindrical sample that lies completely inside the sample, removing the air around it. You choose the exterior (air) value, a cube or a square column, and an optional safety margin. Pores inside the sample with the same value as the air are kept, and for 3D volumes the box fits every slice, even when the sample shifts between slices or isn't perfectly round. Works on 2D images, 3D volumes and 4D time series (the box found on the time step shown is cut from every time step). The settings dialog doesn't block the viewer, so pixel values can still be checked by hovering over the image.
-- **Crop Box**: choose the box to keep by hand - in X/Y a square centered in the image (only its side is chosen) or any box, typed in or drawn on the image with the mouse (drag inside it to move it, drag its edges and corners to resize it), and for volumes a range of Z slices, optionally a cube. The box is shown on the image while choosing. Works on 2D images, 2D time series (X/Y only), 3D volumes and 4D time series.
+- **Crop Box**: choose the box to keep by hand - in X/Y a square centered in the image (only its side is chosen) or any box, typed in or drawn on the image with the mouse (drag inside it to move it, drag its edges and corners to resize it), and for volumes a range of Z slices, optionally a cube. The box is shown on the image while choosing (dashed on slices outside the Z range), and the dialog doesn't block the viewer, so you can scroll through the slices to check that the box stays inside the sample. Works on 2D images, 2D time series (X/Y only), 3D volumes and 4D time series (the box is cut from every time step).
 - **Save As**: save the image currently in the viewer, e.g. after binarizing or cropping, as losslessly compressed (Deflate) TIFFs - every value is kept, and segmented images become many times smaller:
   - *Image Sequence*: one TIFF file per slice in a chosen folder. Slices keep their original file names (or `<name>_0000.tif`, ... for a volume opened from one multi-page TIFF), so each slice keeps its original slice number, also after cropping.
   - *Single Image*: one TIFF file - a multi-page TIFF for a 3D volume.
@@ -172,7 +171,6 @@ This is what you'd use while actively editing the source in an editor like VS Co
 
 2. **Prepare the image** (`Process` menu):
    - `Binarize` - pick which pixel value is the foreground; everything else becomes background. Needed for multi-label (segmented) images before running the analyses.
-   - `Cropping > Crop Center...` - for a cylindrical sample surrounded by air, crop the largest box that lies inside the sample. Shows the box it found and asks before cropping.
    - `Cropping > Crop Box (X, Y and Z)...` - crop by hand: a centered square or any box (typed in, or drawn on the image with `Draw rectangle`), plus a range of Z slices for volumes.
    - `Cropping > Preview Time Step...` - for a low-memory time series: show another time step with the crop and binarization applied, e.g. to check the crop still fits the sample there.
 
@@ -300,8 +298,8 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 - **Unreleased** - Large 4D datasets, manual cropping, compressed saving
   - Import time series where each time step is a subfolder of 2D slices; folders listed and slices read in parallel (much faster on network drives), with progress and Cancel while loading
-  - `Process > Cropping > Crop Box`: centered square or any box in X/Y (typed or drawn on the image), Z range or cube for volumes - for 2D images, 2D/4D time series and 3D volumes
-  - Crop Center, Crop Box and Binarize for 4D time series - in low-memory mode they're applied to every volume as it loads; `Preview Time Step` to check another time step
+  - `Process > Cropping > Crop Box`: centered square or any box in X/Y (typed or drawn on the image), Z range or cube for volumes - for 2D images, 2D/4D time series and 3D volumes. It replaces `Crop Center`, which has been removed
+  - Crop Box and Binarize for 4D time series - in low-memory mode they're applied to every volume as it loads; `Preview Time Step` to check another time step
   - `File > Save As > Time Series`: one TIFF per time step with the crop applied, can be cancelled and continued
   - Every `Save As` writes losslessly compressed (Deflate) TIFFs
   - REV/RES results: `Export Data as CSV` for the tab shown, S2 or F2 (whole image, mean and standard deviation per size)
