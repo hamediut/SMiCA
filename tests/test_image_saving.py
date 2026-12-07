@@ -131,6 +131,19 @@ def test_save_tiff_sequence_writes_one_file_per_slice_with_given_names(tmp_path)
     assert calls[-1] == (6, 6)
 
 
+def test_save_tiff_sequence_compressed_reads_back_with_pil(tmp_path):
+    # The slice-folder imports read slices with PIL - it must decode the compressed files.
+    volume = make_volume()
+    names = [f"s_{z}.tif" for z in range(volume.shape[0])]
+    save_tiff_sequence(str(tmp_path), volume, names, compress=True)
+
+    for z, name in enumerate(names):
+        with Image.open(tmp_path / name) as img:
+            np.testing.assert_array_equal(np.array(img), volume[z])
+        with tifffile.TiffFile(tmp_path / name) as tif:
+            assert tif.pages[0].compression == tifffile.COMPRESSION.ADOBE_DEFLATE
+
+
 def test_save_tiff_sequence_rejects_wrong_number_of_names(tmp_path):
     with pytest.raises(ValueError, match="file names"):
         save_tiff_sequence(str(tmp_path), make_volume(), ["only_one.tif"])

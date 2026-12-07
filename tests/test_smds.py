@@ -13,8 +13,20 @@ from src.micro_gui.analysis.smds import (
     calculate_c2,
     calculate_polytopes_python,
     compute_2d_polytope_curves,
+    compute_3d_polytope_curves,
     average_curve_series,
 )
+
+
+def test_scaled_c2_3d_is_c2_over_phase_fraction():
+    """3D uses the same scaling as 2D: scaled C2 = C2(r) / phi."""
+    volume = np.random.default_rng(1).integers(0, 2, size=(12, 14, 16), dtype=np.uint8)
+    raw, scaled = compute_3d_polytope_curves(volume, ['s2', 'c2'])
+    np.testing.assert_allclose(scaled['c2'][:, 1], raw['c2'][:, 1] / volume.mean(), atol=1e-12)
+    assert scaled['c2'][0, 1] == pytest.approx(1.0)
+    # S2 keeps its own scaling, (S2 - phi^2) / (phi - phi^2)
+    phi = volume.mean()
+    np.testing.assert_allclose(scaled['s2'][:, 1], (raw['s2'][:, 1] - phi ** 2) / (phi - phi ** 2), atol=1e-12)
 
 
 class TestTwoPointCorrelation:
@@ -190,6 +202,19 @@ class TestNonSquare2D:
     def test_c2_never_exceeds_s2(self, image):
         """Same cluster implies same phase, so C2(r) <= S2(r) at every r."""
         assert np.all(calculate_c2(image) <= calculate_s2_periodic(image) + 1e-12)
+
+    def test_scaled_c2_is_c2_over_phase_fraction(self, image):
+        """Scaled C2 = C2(r) / C2(0) = C2(r) / phi, like the other scaled curves (1 at r = 0)."""
+        raw, scaled = compute_2d_polytope_curves(image, ['c2'])
+        np.testing.assert_allclose(scaled['c2'][:, 1], raw['c2'][:, 1] / image.mean(), atol=1e-12)
+        assert 's2' not in raw  # S2 is no longer needed for C2
+
+    def test_scaled_c2_isolated_pixels(self):
+        """Isolated single pixels: in the same cluster only at r = 0, so scaled C2 = [1, 0, 0, ...]."""
+        img = np.zeros((20, 20), dtype=np.uint8)
+        img[::4, ::4] = 1
+        _, scaled = compute_2d_polytope_curves(img, ['c2'])
+        np.testing.assert_allclose(scaled['c2'][:, 1], np.r_[1.0, np.zeros(9)], atol=1e-12)
 
     def test_fully_foreground_row_counts_as_a_ring_in_L(self):
         """A periodic row that is entirely phase holds a segment of any length at each of its positions."""

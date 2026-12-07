@@ -71,7 +71,7 @@ from .connected_components_settings_dialog import ConnectedComponentsSettingsDia
 
 # cropping
 from .crop_center_dialog import CropCenterDialog
-from .crop_z_range_dialog import CropZRangeDialog
+from .crop_box_dialog import CropBoxDialog
 from ..processing.cropping import (
     CropBox, combine_crop_boxes, crop_image, exterior_value_candidates, find_center_crop_box
 )
@@ -761,12 +761,14 @@ class SaveImageThread(QThread):
 
     def run(self):
         try:
+            # compress=True: lossless Deflate - every value kept, much smaller files
             if self.file_names is None:
-                save_tiff(self.destination, self.image_data, progress_callback=self.progress.emit)
+                save_tiff(self.destination, self.image_data, progress_callback=self.progress.emit,
+                          compress=True)
             else:
                 save_tiff_sequence(
                     self.destination, self.image_data, self.file_names,
-                    progress_callback=self.progress.emit,
+                    progress_callback=self.progress.emit, compress=True,
                 )
             self.finished.emit(self.destination)
         except Exception as e:
@@ -926,8 +928,8 @@ class ImageViewer(QMainWindow):
         # The image a running center crop search was started for - its result is only
         # applied if that image is still the one shown.
         self._crop_search_image: Optional[np.ndarray] = None
-        # Crop Z Range: the open (non-modal) settings dialog, if any.
-        self.crop_z_dialog: Optional[CropZRangeDialog] = None
+        # Crop Box: the open (non-modal) settings dialog, if any.
+        self.crop_box_dialog: Optional[CropBoxDialog] = None
 
         # File > Save As: the background thread writing the image to disk, if any.
         self.save_thread: Optional[SaveImageThread] = None
@@ -1034,12 +1036,13 @@ class ImageViewer(QMainWindow):
         save_sequence_action = save_as_menu.addAction("Image &Sequence (one TIFF per slice)...")
         save_sequence_action.setStatusTip(
             "Save every slice of the current 3D volume as its own TIFF file in a folder, "
-            "named after the original slices")
+            "named after the original slices (compressed losslessly)")
         save_sequence_action.triggered.connect(self.save_as_image_sequence)
 
         save_single_action = save_as_menu.addAction("Single &Image (TIFF, 2D or 3D)...")
         save_single_action.setStatusTip(
-            "Save the current image as one TIFF file - a multi-page TIFF for a 3D volume")
+            "Save the current image as one TIFF file - a multi-page TIFF for a 3D volume "
+            "(compressed losslessly)")
         save_single_action.triggered.connect(self.save_as_single_image)
 
         save_series_action = save_as_menu.addAction("&Time Series (one TIFF per time step)...")
@@ -1072,12 +1075,12 @@ class ImageViewer(QMainWindow):
         )
         crop_center_action.triggered.connect(self.open_crop_center_dialog)
 
-        crop_z_action = cropping_menu.addAction("Crop &Z Range...")
-        crop_z_action.setStatusTip(
-            "Keep only a range of Z slices - e.g. cut the top or bottom off a column, or "
-            "choose where a cube starts"
+        crop_box_action = cropping_menu.addAction("Crop &Box (X, Y and Z)...")
+        crop_box_action.setStatusTip(
+            "Keep a box: a centered square or any box in X/Y (typed or drawn on the image), "
+            "and for volumes a range of Z slices - e.g. where a cube starts"
         )
-        crop_z_action.triggered.connect(self.open_crop_z_range_dialog)
+        crop_box_action.triggered.connect(self.open_crop_box_dialog)
 
         cropping_menu.addSeparator()
 
@@ -1303,6 +1306,9 @@ class ImageViewer(QMainWindow):
             Qt.TransformationMode.SmoothTransformation
         )
         self.image_label.setPixmap(scaled_pixmap)
+
+        if self.crop_box_dialog is not None and self.crop_box_dialog.isVisible():
+            self._update_crop_overlay()
 
     def on_slice_changed(self, value: int):
         """
@@ -2405,11 +2411,11 @@ class ImageViewer(QMainWindow):
         """
         Replace the current image with the contents of `box` and refresh the whole view.
 
-        `box` is in the coordinates of the image as currently shown. For a 4D time series
-        the same box is cut from every time step: from the 4D array in memory, or - in
-        low-memory mode - from the preview, with the box recorded (series_crop_box, in the
-        coordinates of the original volumes) so every other time step is cropped the same
-        way as it is loaded.
+        `box` is in the coordinates of the image as currently shown. For a time series the
+        same box is cut from every time step: for 2D time steps only in X/Y (the first axis
+        is time); for a 4D series from the array in memory, or - in low-memory mode - from
+        the preview, with the box recorded (series_crop_box, in the coordinates of the
+        original volumes) so every other time step is cropped the same way as it is loaded.
 
         description: what kind of crop this is, e.g. "center crop" - shown in the title.
         """
@@ -2418,6 +2424,9 @@ class ImageViewer(QMainWindow):
         if self.data_mode == '4d_time_series':
             # every time step at once; .copy() for the same reason as in crop_image()
             cropped = self.current_image_data[(slice(None),) + box.slices(3)].copy()
+        elif self.data_mode == 'time_series':
+            # every 2D time step at once, in X/Y only
+            cropped = self.current_image_data[(slice(None),) + box.slices(2)].copy()
         else:
             cropped = crop_image(self.current_image_data, box)
 
@@ -2433,8 +2442,11 @@ class ImageViewer(QMainWindow):
 
         # Keep the names of the slices that survive the crop, so a later Save As > Image
         # Sequence still writes e.g. "rock_0250.tif" for what was slice 250 before cropping.
+        # (A 2D time series keeps every time step, so all its names.)
         slice_file_names = None
-        if cropped.ndim == 3 and self.slice_file_names is not None:
+        if self.data_mode == 'time_series':
+            slice_file_names = self.slice_file_names
+        elif cropped.ndim == 3 and self.slice_file_names is not None:
             slice_file_names = self.slice_file_names[box.z_start:box.z_stop]
 
         # Reuse the normal "new image loaded" path: it resets the sliders, the display range,
@@ -2448,62 +2460,108 @@ class ImageViewer(QMainWindow):
         )
 
         depth, height, width = box.size_zyx
-        size = f"{width} x {height} x {depth}" if cropped.ndim >= 3 else f"{width} x {height}"
-        which = "every time step" if is_series else "the image"
+        has_z = self.data_mode not in ('2d', 'time_series')
+        size = f"{width} x {height} x {depth}" if has_z else f"{width} x {height}"
+        which = "every time step" if is_series or self.data_mode == 'time_series' else "the image"
         self.status_bar.showMessage(f"Cropped {which} ({description}): {size}")
 
-    def open_crop_z_range_dialog(self):
+    def _crop_dims(self):
         """
-        Process > Cropping > Crop Z Range...: keep only a range of slices of a 3D volume, or
-        of every time step of a 4D time series - e.g. to cut the top or bottom off a square
-        column from Crop Center, or to choose where a cube starts.
+        (n_slices, height, width) of what the crop tools work on - n_slices is None when
+        there is no Z axis: a 2D image, or a time series of 2D images (whose first axis is
+        time, not Z).
+        """
+        if self.data_mode == 'time_series':
+            return (None,) + self.current_image_data.shape[1:]
+        volume = self._crop_volume()
+        if volume.ndim == 2:
+            return (None,) + volume.shape
+        return volume.shape
 
-        Non-modal like Crop Center, so the user can scroll through the slices to find the
-        range; the crop is applied in _apply_z_range_crop when OK is clicked.
+    def open_crop_box_dialog(self):
         """
-        if self.crop_z_dialog is not None and self.crop_z_dialog.isVisible():
-            self.crop_z_dialog.raise_()
-            self.crop_z_dialog.activateWindow()
+        Process > Cropping > Crop Box (X, Y and Z)...: keep a box - in X/Y a square centered
+        in the image or any box (typed in, or drawn on the image), and for volumes a range of
+        Z slices. Works on every kind of data; for a time series the same box is cut from
+        every time step (see _apply_crop).
+
+        Non-modal like Crop Center, so the user can scroll through the slices and draw on the
+        image while it is open. The box is shown on the image meanwhile (_update_crop_overlay),
+        and applied in _apply_box_crop when OK is clicked.
+        """
+        if self.crop_box_dialog is not None and self.crop_box_dialog.isVisible():
+            self.crop_box_dialog.raise_()
+            self.crop_box_dialog.activateWindow()
             return
 
         if self.current_image_data is None:
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
 
-        # A 2D time series' first axis is time, and a 2D image has no Z axis at all.
-        if self.data_mode == 'time_series' or self._crop_volume().ndim != 3:
-            QMessageBox.information(
-                self, "Crop Z Range Not Available",
-                "Crop Z Range works on 3D volumes and 4D time series (a 3D volume per time step)."
-            )
-            return
+        n_slices, height, width = self._crop_dims()
+        if n_slices is not None and n_slices < 2:
+            n_slices = None  # a single slice can't be cropped in Z
 
-        n_slices, height, width = self._crop_volume().shape
-        if n_slices < 2:
-            QMessageBox.information(self, "Crop Z Range", "This volume has only one slice.")
-            return
-
-        self.crop_z_dialog = CropZRangeDialog(
-            n_slices, height, width, current_slice=lambda: self.current_slice_index, parent=self
+        dialog = CropBoxDialog(
+            height, width, n_slices, current_slice=lambda: self.current_slice_index, parent=self
         )
-        # Same reason as for Crop Center: only apply the range to the image it was chosen for.
-        self._crop_z_image_ref = weakref.ref(self.current_image_data)
-        self.crop_z_dialog.accepted.connect(self._apply_z_range_crop)
-        self.crop_z_dialog.show()
+        self.crop_box_dialog = dialog
+        # Same reason as for Crop Center: only apply the box to the image it was chosen for.
+        self._crop_box_image_ref = weakref.ref(self.current_image_data)
 
-    def _apply_z_range_crop(self):
-        """Called when the (non-modal) Crop Z Range dialog is accepted."""
-        if self._crop_z_image_ref() is not self.current_image_data:
+        # The dialog and the rectangle on the image follow each other: changing the numbers
+        # redraws the rectangle, drawing/moving/resizing it with the mouse changes the numbers.
+        dialog.box_changed.connect(self._update_crop_overlay)
+        dialog.draw_mode_toggled.connect(self.image_label.set_crop_rect_editing)
+        self.image_label.crop_rect_changed.connect(dialog.set_xy_box)
+        dialog.finished.connect(self._close_crop_box_overlay)   # OK or Cancel
+        dialog.accepted.connect(self._apply_box_crop)
+        dialog.show()
+        self._update_crop_overlay()
+
+    def _update_crop_overlay(self):
+        """Show the Crop Box dialog's current box on the image - dashed on a slice outside its Z range."""
+        dialog = self.crop_box_dialog
+        if dialog is None or not dialog.isVisible():
+            self.image_label.set_crop_rect(None)
+            return
+        z_range = dialog.get_z_range()
+        dashed = z_range is not None and not (z_range[0] <= self.current_slice_index < z_range[1])
+        self.image_label.set_crop_rect(dialog.get_xy_box(), dashed=dashed)
+
+    def _close_crop_box_overlay(self):
+        """The Crop Box dialog closed: stop drawing and take the rectangle off the image."""
+        self.image_label.set_crop_rect_editing(False)
+        self.image_label.set_crop_rect(None)
+        try:
+            self.image_label.crop_rect_changed.disconnect(self.crop_box_dialog.set_xy_box)
+        except (RuntimeError, TypeError):
+            pass  # already disconnected
+
+    def _apply_box_crop(self):
+        """Called when the (non-modal) Crop Box dialog is accepted."""
+        if self._crop_box_image_ref() is not self.current_image_data:
             QMessageBox.warning(
                 self, "Image Changed",
-                "The image changed while the Crop Z Range dialog was open.\n\n"
-                "Please open Process > Cropping > Crop Z Range... again."
+                "The image changed while the Crop Box dialog was open.\n\n"
+                "Please open Process > Cropping > Crop Box... again."
             )
             return
 
-        z_start, z_stop = self.crop_z_dialog.get_z_range()
-        _, height, width = self._crop_volume().shape
-        self._apply_crop(CropBox(z_start, z_stop, 0, height, 0, width), "Z range crop")
+        dialog = self.crop_box_dialog
+        x_start, y_start, x_stop, y_stop = dialog.get_xy_box()
+        z_range = dialog.get_z_range()
+        if z_range is None:
+            # No Z axis to crop: a 2D time series keeps every time step, a 2D image its only "slice".
+            z_range = (0, self.current_image_data.shape[0] if self.data_mode == 'time_series' else 1)
+        box = CropBox(z_range[0], z_range[1], y_start, y_stop, x_start, x_stop)
+
+        n_slices, height, width = self._crop_dims()
+        if box.size_zyx[1:] == (height, width) and (dialog.get_z_range() is None or box.size_zyx[0] == n_slices):
+            self.status_bar.showMessage("Crop Box: the box is the whole image - nothing cropped")
+            return
+
+        self._apply_crop(box, "box crop")
 
     def open_preview_time_step_dialog(self):
         """

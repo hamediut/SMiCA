@@ -46,7 +46,7 @@ PAPER_STYLE = {
 matplotlib.rcParams.update(PAPER_STYLE)
 
 # Per-function line style in plots that show several SMDs together. When the phase is one
-# big connected cluster, C2 = S2 and the two curves lie exactly on top of each other: S2 is
+# big connected cluster, C2 = S2 and the two raw curves lie exactly on top of each other: S2 is
 # therefore drawn twice as wide and underneath every other curve (zorder below the default
 # 2), so it shows as a border on both sides of the C2 line drawn on top of it.
 CURVE_STYLES = {

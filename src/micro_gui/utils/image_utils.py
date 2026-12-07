@@ -477,7 +477,7 @@ def save_tiff(file_path, image, progress_callback=None, compress=False):
                 progress_callback(z + 1, n_pages)
 
 
-def save_tiff_sequence(folder, image, file_names, progress_callback=None):
+def save_tiff_sequence(folder, image, file_names, progress_callback=None, compress=False):
     """
     Save every slice of a 3D (Z, Y, X) array as its own single-page TIFF file in `folder`:
     slice z is written to file_names[z].
@@ -491,15 +491,18 @@ def save_tiff_sequence(folder, image, file_names, progress_callback=None):
         file_names: one file name per slice (names only, no folder), e.g. from
             default_slice_names() or the original slice files' names.
         progress_callback: optional f(files_written, total_files), called after each file.
+        compress: True compresses every file with Deflate - lossless, see save_tiff. The
+            slice-folder imports (PIL) read these files too.
     """
     if image.ndim != 3:
         raise ValueError(f"Expected a 3D (Z, Y, X) array, got an array with shape {image.shape}")
     if len(file_names) != image.shape[0]:
         raise ValueError(f"Got {len(file_names)} file names for {image.shape[0]} slices")
 
+    compression = {'compression': 'zlib', 'compressionargs': {'level': DEFLATE_LEVEL}} if compress else {}
     n_slices = image.shape[0]
     for z, name in enumerate(file_names):
         path = long_path_safe(os.path.join(folder, name))
-        tifffile.imwrite(path, _as_tiff_page(image[z]), photometric='minisblack')
+        tifffile.imwrite(path, _as_tiff_page(image[z]), photometric='minisblack', **compression)
         if progress_callback is not None:
             progress_callback(z + 1, n_slices)
