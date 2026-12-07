@@ -6,14 +6,12 @@ be unit-tested on plain numpy arrays.
 
 from .cropping import (
     CropBox,
+    combine_crop_boxes,
     crop_image,
-    exterior_value_candidates,
-    find_center_crop_box,
 )
 
 __all__ = [
     'CropBox',
+    'combine_crop_boxes',
     'crop_image',
-    'exterior_value_candidates',
-    'find_center_crop_box',
 ]

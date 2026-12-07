@@ -1066,8 +1066,7 @@ def calculate_c2(image_data: np.ndarray) -> np.ndarray:
 
     Returns:
         1D array of C2 values, r = 0..Nt-1 where Nt = min(image_data.shape) // 2 - the same
-        length as calculate_s2_periodic(), so scale_c2_by_connectedness() can divide them
-        point by point.
+        length (and r axis) as calculate_s2_periodic().
     """
     if image_data.ndim != 2:
         raise ValueError('calculate_c2 only supports 2D images.')
@@ -1124,8 +1123,7 @@ def _compute_s2_native_periodic(binary_image: np.ndarray, nt: int) -> np.ndarray
 def calculate_s2_periodic(image_data: np.ndarray) -> np.ndarray:
     """
     Periodic two-point probability function S2(r) of a 2D binary image - the S2 used
-    everywhere in the app: polytope plots, the denominator for
-    scale_c2_by_connectedness(), RES, and Chord Length.
+    everywhere in the app: polytope plots, RES, and Chord Length.
 
     Follows Torquato (2002), Random Heterogeneous Materials, Sec. 12.5.1: a segment of r
     pixels is moved one pixel at a time along every row and column, and the number of
@@ -1146,52 +1144,6 @@ def calculate_s2_periodic(image_data: np.ndarray) -> np.ndarray:
     nt = min(image_data.shape) // 2  # same length as calculate_s2() returns
     binary = (image_data != 0).astype(np.uint8)
     return _compute_s2_native_periodic(binary, nt)
-
-
-def scale_c2_by_connectedness(c2_values: np.ndarray, s2_values: np.ndarray) -> np.ndarray:
-    """
-    Conditional connectedness ratio g(r) = C2(r) / S2(r): given that two points a distance r
-    apart are already known to be in the same phase, the probability that they are also in
-    the same connected cluster.
-
-    Unlike dividing by its own r=0 value (C2(r)/C2(0), which only guarantees f(0)=1), this
-    ratio is bounded in [0, 1] at EVERY r, not just at r=0 - C2(r) <= S2(r) always holds (being in
-    the same cluster is a strictly stronger condition than being in the same phase), so the
-    ratio can never exceed 1. It also automatically equals 1 at r=0 (C2(0) = S2(0) = phi), so
-    it still fits the same "starts at 1" visual convention as the other scaled f(r) curves.
-
-    This is the more physically direct question for understanding connectivity/percolation:
-    a value near 1 at some r means the phase stays well-connected out to that distance; a
-    value dropping toward 0 means phase-similarity increasingly does NOT imply connectivity.
-
-    Reference: this ratio-based "connectedness" interpretation follows the same spirit as the
-    pair-connectedness function used in the continuum-percolation literature, e.g.:
-        S. Torquato, J. D. Beasley, Y. C. Chiew, "Two-point cluster function for continuum
-        percolation", J. Chem. Phys. 88, 6540 (1988). https://doi.org/10.1063/1.454440
-    Note that paper's own pair-connectedness function P2(r) is instead normalized by phi**2
-    (i.e. C2(r) = phi**2 * P2(r)), analogous to how S2(r)/phi**2 gives a radial-distribution-
-    style g(r) - that quantity does NOT start at 1 at r=0 (it starts at 1/phi), so it doesn't
-    match this module's "all scaled curves start at 1" convention the way C2(r)/S2(r) does.
-    Dividing pointwise by S2(r) instead (as done here) is the convention used elsewhere in
-    the microstructure-reconstruction literature to express connectedness as a conditional
-    probability - see e.g. the discussion of C2/S2 in microstructure-reconstruction papers
-    such as https://arxiv.org/abs/2402.15815.
-
-    Args:
-        c2_values: raw C2(r) array from calculate_c2() (2D) or calculate_c2_3d() (3D).
-        s2_values: raw S2(r) array from calculate_s2_periodic() (2D) or
-            calculate_s2_periodic_3d() (3D), computed on the SAME image - the same S2 curve
-            the polytope plots show. Not calculate_s2()/calculate_s2_3d() (non-periodic),
-            since those use a different boundary convention.
-
-    Returns:
-        1D array, g(0) = 1.0, bounded in [0, 1] elsewhere. NaN at any r where S2(r) == 0
-        exactly (no same-phase pairs at that distance to condition on - e.g. a fragmented
-        structure whose largest chord is shorter than r, so the ratio is genuinely
-        undefined there, not just numerically unstable).
-    """
-    with np.errstate(invalid='ignore', divide='ignore'):  # S2(r) == 0 is a real, expected case (see above) - don't warn for it
-        return c2_values / s2_values
 
 
 ###---------------------two-point cluster function C2 in 3D (periodic, no GooseEYE dependency)------------------------
@@ -1375,8 +1327,8 @@ def _compute_s2_native_periodic_3d(binary_image: np.ndarray, nt: int) -> np.ndar
 def calculate_s2_periodic_3d(image_data: np.ndarray) -> np.ndarray:
     """
     Periodic two-point probability function S2(r) of a 3D binary volume - the S2 used
-    everywhere in the app for 3D data: polytope plots, the denominator for
-    scale_c2_by_connectedness(), REV (calculate_s2_4d()), and Chord Length.
+    everywhere in the app for 3D data: polytope plots, REV (calculate_s2_4d()), and
+    Chord Length.
 
     3D analogue of calculate_s2_periodic() (Torquato 2002, Sec. 12.5.1): sampled along all
     three axes, each wrapping around modulo its own length (no padding), and averaged.
@@ -1441,11 +1393,12 @@ def calculate_L_3d(image_data: np.ndarray) -> np.ndarray:
     with the same native periodic convention. Does NOT require a cubic volume - see
     compute_L_native_periodic_3d().
 
-    Unlike C2, L(r) decays to 0 as r grows for any structure that isn't 100% foreground (an
-    entire line segment fully inside the foreground phase becomes vanishingly likely once r
-    exceeds the largest chord in the material) - it does NOT level off at a nonzero value the
-    way S2 (at phi^2) or C2 (for a percolating structure) can, so its scaled curve is
-    scale_by_initial_value() (L(r)/L(0)), the same scaling the 2D L uses.
+    L(r) decays to 0 as r grows for any structure that isn't 100% foreground (an entire line
+    segment fully inside the foreground phase becomes vanishingly likely once r exceeds the
+    largest chord in the material) - it never levels off at a nonzero value the way S2 (at
+    phi^2) or C2 (for a percolating structure) can. Its scaled curve is
+    scale_by_initial_value() (L(r)/L(0)), the same scaling as the 2D L and as C2, so it
+    always goes from 1 to 0.
 
     Args:
         image_data: 3D binary image array (values should be 0 and 1)
@@ -1805,14 +1758,21 @@ def scale_by_initial_value(values: np.ndarray) -> np.ndarray:
     """
     Normalize a curve by its own r=0 value: f(r) = values(r) / values(0).
 
-    Used for the lineal-path function L (2D and 3D). This is the same idea as cal_fn() -
-    f(r) = (P(r) - P_inf) / (P(0) - P_inf) - with P_inf = 0, because L(r) decays to 0 at
-    large r for any structure that isn't 100% foreground (an entire segment of length r
-    lying inside the phase becomes impossible once r exceeds the longest chord). So f(0) = 1
-    and f(r) -> 0, the same visual convention as the other scaled curves.
+    This is the same idea as cal_fn() - f(r) = (P(r) - P_inf) / (P(0) - P_inf) - with
+    P_inf = 0, for functions that decay to 0 at large r. So f(0) = 1 and f(r) -> 0, the
+    same visual convention as the other scaled curves. Used for (2D and 3D):
 
-    If the phase is absent (L(0) = phi = 0), the result is all NaN (0/0), returned without a
-    RuntimeWarning - the same convention as cal_fn().
+    - the lineal-path function L: an entire segment of length r lying inside the phase
+      becomes impossible once r exceeds the longest chord, so L(r) -> 0.
+    - the two-point cluster function C2: C2(0) = phi, so f(r) = C2(r)/phi - the probability
+      that the point at distance r lies in the SAME cluster, given the first point is in the
+      phase. For isolated clusters (e.g. separate pores) C2(r) -> 0. If the phase percolates,
+      C2(r) levels off at (phi * P)**2 instead (Torquato 2002), with P the fraction of the
+      phase in the sample-spanning cluster - so a tail ABOVE 0 here shows long-range
+      connectivity.
+
+    If the phase is absent (values(0) = phi = 0), the result is all NaN (0/0), returned
+    without a RuntimeWarning - the same convention as cal_fn().
     """
     if values[0] == 0:
         return np.full(np.shape(values), np.nan)
@@ -1887,31 +1847,28 @@ def compute_2d_polytope_curves(image_2d: np.ndarray, selected_polytopes: List[st
     duplicated between the two.
 
     S2 is the periodic S2 (calculate_s2_periodic(), Torquato 2002 Sec. 12.5.1), scaled
-    with cal_fn(n=2); the same S2 is the denominator of the scaled C2 (C2/S2).
+    with cal_fn(n=2). C2 (calculate_c2(), same periodic convention) is scaled by its own
+    r = 0 value, C2(r)/C2(0) = C2(r)/phi - see scale_by_initial_value().
     L, P3H, P3V, P4 and P6 come from calculate_polytopes_python().
 
-    The image need not be square: every function uses the same periodic convention (each
+    The image doesn't neeed to be square: every function uses the same periodic convention (each
     axis wraps at its own length) and returns Nt = min(image_2d.shape) // 2 points, e.g.
     r = 0..274 for a 551 x 580 slice - the same rule as compute_3d_polytope_curves().
     """
     raw_curves = {}
     scaled_curves = {}
 
-    # One periodic S2 (Torquato 2002, Sec. 12.5.1) serves both the S2 curve and the C2
-    # denominator: computed at most once, and both curves share one convention.
-    if 's2' in selected_polytopes or 'c2' in selected_polytopes:
-        s2_values = calculate_s2_periodic(image_2d)
-        r_axis = np.arange(len(s2_values), dtype=np.float64)
-
     if 's2' in selected_polytopes:
+        s2_values = calculate_s2_periodic(image_2d)  # periodic S2 (Torquato 2002, Sec. 12.5.1)
+        r_axis = np.arange(len(s2_values), dtype=np.float64)
         raw_curves['s2'] = np.column_stack((r_axis, s2_values))
         scaled_curves['s2'] = np.column_stack((r_axis, cal_fn(s2_values, n=2)))
 
     if 'c2' in selected_polytopes:
         c2_values = calculate_c2(image_2d)
-        f2_c2_values = scale_c2_by_connectedness(c2_values, s2_values)  # C2/S2 with the SAME S2 that is plotted
+        r_axis = np.arange(len(c2_values), dtype=np.float64)
         raw_curves['c2'] = np.column_stack((r_axis, c2_values))
-        scaled_curves['c2'] = np.column_stack((r_axis, f2_c2_values))
+        scaled_curves['c2'] = np.column_stack((r_axis, scale_by_initial_value(c2_values)))  # C2(r)/phi
 
     other_polytopes = [name for name in selected_polytopes if name not in ('s2', 'c2')]
     if other_polytopes:
@@ -1929,26 +1886,24 @@ def compute_3d_polytope_curves(image_3d: np.ndarray, selected_polytopes: List[st
     it wasn't asked about.
 
     All three use the same periodic convention: S2 from calculate_s2_periodic_3d()
-    (scaled with cal_fn(n=2), and the denominator of the scaled C2), C2 from
-    calculate_c2_3d(), L from calculate_L_3d() (scaled as L(r)/L(0)).
+    (scaled with cal_fn(n=2)), C2 from calculate_c2_3d() (scaled as C2(r)/C2(0) =
+    C2(r)/phi), L from calculate_L_3d() (scaled as L(r)/L(0)) - the same scalings as
+    compute_2d_polytope_curves().
     """
     raw_curves = {}
     scaled_curves = {}
 
-    # Same as the 2D helper: one periodic S2 for both the S2 curve and the C2 denominator.
-    if 's2' in selected_polytopes or 'c2' in selected_polytopes:
+    if 's2' in selected_polytopes:
         s2_values = calculate_s2_periodic_3d(image_3d)
         r_axis = np.arange(len(s2_values), dtype=np.float64)
-
-    if 's2' in selected_polytopes:
         raw_curves['s2'] = np.column_stack((r_axis, s2_values))
         scaled_curves['s2'] = np.column_stack((r_axis, cal_fn(s2_values, n=2)))
 
     if 'c2' in selected_polytopes:
         c2_values = calculate_c2_3d(image_3d)
-        f2_c2_values = scale_c2_by_connectedness(c2_values, s2_values)
+        r_axis = np.arange(len(c2_values), dtype=np.float64)
         raw_curves['c2'] = np.column_stack((r_axis, c2_values))
-        scaled_curves['c2'] = np.column_stack((r_axis, f2_c2_values))
+        scaled_curves['c2'] = np.column_stack((r_axis, scale_by_initial_value(c2_values)))  # C2(r)/phi
 
     if 'L' in selected_polytopes:
         L_values = calculate_L_3d(image_3d)
@@ -2147,9 +2102,10 @@ def average_curve_series(curve_series: List[np.ndarray]) -> np.ndarray:
             same r axis (same convention as omega_n()).
 
     Returns:
-        One [r, mean value] array with the same r axis. NaN values (e.g. the scaled C2 =
-        C2/S2 at an r where S2 = 0 on some slice) are skipped, so the mean at that r is
-        over the slices where the value is defined; it is NaN only if no slice has a value.
+        One [r, mean value] array with the same r axis. NaN values (e.g. every scaled curve
+        of a slice that contains none of the phase, where phi = 0) are skipped, so the mean
+        at that r is over the slices where the value is defined; it is NaN only if no slice
+        has a value.
     """
     if not curve_series:
         raise ValueError('curve_series must not be empty.')

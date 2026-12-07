@@ -1,8 +1,9 @@
 """
-Plot window for displaying REV analysis results.
+Plot window for displaying REV (3D volume) and RES (2D image) analysis results.
 """
 
 import numpy as np
+import pandas as pd
 import matplotlib
 matplotlib.use('QtAgg')
 import matplotlib.pyplot as plt
@@ -16,9 +17,12 @@ from .plot_style import figure_size, mark_phase_fraction, r_axis_label, save_fig
 
 class RevPlotWindow(QMainWindow):
     """
-    Window to display REV analysis results.
-    Shows S2 and F2 correlation functions for different subvolume sizes
-    to help determine the REV.
+    Window to display REV (3D) or RES (2D) analysis results.
+    Shows the S2 and F2 correlation functions of the whole image and the average over
+    random subimages of each size (one tab each), to help determine the REV/RES.
+
+    File menu: for the active tab (S2 or F2), save its plot as an image, or export its
+    curves - including the standard deviation per size - to a CSV file (see curves_table).
     """
 
     def __init__(self, s2_dict, f2_dict, calc_type="REV", parent = None):
@@ -114,6 +118,10 @@ class RevPlotWindow(QMainWindow):
         save_action.setShortcut("Ctrl+S")
         save_action.triggered.connect(self.save_plots)
 
+        export_csv_action = file_menu.addAction("&Export Data as CSV...")
+        export_csv_action.setShortcut("Ctrl+E")
+        export_csv_action.triggered.connect(self.export_csv)
+
     def closeEvent(self, event):
         """Release both matplotlib figures (S2 + F2 tabs) when this window closes - see
         SliceEvolutionPlotWindow.closeEvent for why this is needed."""
@@ -145,7 +153,7 @@ class RevPlotWindow(QMainWindow):
         file_path, _ = QFileDialog.getSaveFileName(
             self, # parent (QWidget or QMainWindow)
             f"Save {plot_name} Plot",
-            suggested_save_path(f"rev_{plot_name.lower()}_plot"),  # opens in the last-used save folder
+            suggested_save_path(f"{self.calc_type.lower()}_{plot_name.lower()}_plot"),  # e.g. "res_s2_plot", in the last-used save folder
             # selected filters (allowed file types)
             "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg);;PDF Document (*.pdf);;All Files (*)"
         )
@@ -156,3 +164,63 @@ class RevPlotWindow(QMainWindow):
                 remember_save_dir(file_path)  # so the next Save dialog opens in this same folder
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to save plot:\n{str(e)}")
+
+    def _active_function(self) -> str:
+        """"S2" or "F2" - the function shown in the active tab (S2 is tab 0, F2 tab 1)."""
+        return "S2" if self.tabs.currentIndex() == 0 else "F2"
+
+    def curves_table(self, function: str) -> pd.DataFrame:
+        """
+        Every curve of one function in one table, one row per r (the index, named "r"):
+
+            S2_original, S2_size32_mean, S2_size32_std, S2_size64_mean, S2_size64_std, ...
+
+        (F2_... for function="F2"). "original" is the whole image; for each subimage size,
+        mean and std are taken over the random subimages of that size (the std shows how much
+        they differ - a size has reached the REV/RES when its curves hardly vary). Smaller
+        sizes have fewer r values, so their columns end earlier (NaN below).
+
+        Args:
+            function: "S2" or "F2" - which tab's curves.
+        """
+        curves, key = {"S2": (self.s2_dict, "s2"), "F2": (self.f2_dict, "f2")}[function]
+
+        # whole image first, then the sizes in the order they were calculated (smallest first)
+        columns = {f"{function}_original": pd.Series(np.asarray(curves['original']))}
+        for name, table in curves.items():
+            if name == 'original':
+                continue
+            size = name.split("_")[1]  # "sub_32" -> "32"
+            columns[f"{function}_size{size}_mean"] = table[key]['mean']  # indexed by r
+            columns[f"{function}_size{size}_std"] = table[key]['std']
+        # concat lines the columns up by r, leaving NaN where a curve has no value
+        result = pd.concat(columns, axis=1)
+        result.index.name = "r"
+        return result
+
+    def export_csv(self):
+        """
+        File > Export Data as CSV: save the curves of the active tab - S2 or F2 - to a CSV
+        file (see curves_table), ";"-separated like the other exports, so Excel opens it
+        with European settings.
+        """
+        function = self._active_function()
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Export {function} Data as CSV",
+            # e.g. "res_s2_curves", in the last-used save folder
+            suggested_save_path(f"{self.calc_type.lower()}_{function.lower()}_curves"),
+            "CSV Files (*.csv);;All Files (*)"
+        )
+        if not file_path:
+            return
+        if not file_path.endswith('.csv'):
+            file_path += '.csv'
+
+        try:
+            # 6 decimals: S2 of a low-porosity phase sits around 0.001 at large r, where 4
+            # decimals would keep only one or two significant digits. Missing values stay empty.
+            self.curves_table(function).to_csv(file_path, sep=';', float_format='%.6f', encoding='utf-8')
+            remember_save_dir(file_path)  # so the next Save dialog opens in this same folder
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to export CSV:\n{str(e)}")
