@@ -15,7 +15,7 @@ with open(os.path.join(this_directory, 'requirements.txt'), encoding='utf-8') as
 
 setup(
     name='micro-gui',
-    version='0.3.0',
+    version='0.4.0',  # also in src/micro_gui/__init__.py and installer/SMiCA.iss - change all three
     author='Hamed Amiri',
     author_email='amiiri.hamed@gmail.com',
     description='GUI Application for Statistical Microstructure Characterisation and Analysis',

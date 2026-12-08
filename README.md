@@ -300,7 +300,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Version History
 
-- **Unreleased** - Large 4D datasets, manual cropping, compressed saving
+- **v0.4.0** (2026-12) - Large 4D datasets, manual cropping, compressed saving, chord length in physical units
   - Import time series where each time step is a subfolder of 2D slices; folders listed and slices read in parallel (much faster on network drives), with progress and Cancel while loading
   - `Process > Cropping > Crop Box`: centered square or any box in X/Y (typed or drawn on the image), Z range or cube for volumes - for 2D images, 2D/4D time series and 3D volumes. It replaces `Crop Center`, which has been removed
   - Crop Box and Binarize for 4D time series - applied to every volume as it loads; `Preview Time Step` to check another time step

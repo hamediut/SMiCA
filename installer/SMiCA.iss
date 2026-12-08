@@ -7,7 +7,8 @@
 ; guarantees the target machine has a working copy instead).
 
 #define MyAppName "SMiCA"
-#define MyAppVersion "0.3.0"
+; Keep in step with version= in setup.py and __version__ in src/micro_gui/__init__.py
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "Hamed Amiri"
 #define MyAppExeName "SMiCA.exe"
 
