@@ -38,8 +38,12 @@ A GUI application for analyzing microstructure images using correlation function
 
 ### Chord Length
 
-- Mean chord length via the S2 slope (r=0) and via direct run-length sampling, plus the chord-length distribution, for a single 2D/3D image.
+- Mean chord length via the S2 slope (r=0) and via direct run-length sampling, plus the chord-length distribution p(z), for a single 2D/3D image.
 - Evolution across a 3D/4D stack, with an interactive slice picker for comparing chord-length distributions.
+- Results in physical units: the pixel/voxel size and unit are set in the settings dialog (or "pixels/voxels"). The calculation itself works in pixels; lengths are multiplied by the pixel size, p(z) divided by it.
+- p(z) is a probability density: the fraction of chords per unit of length (e.g. in µm⁻¹), normalized over all chords.
+- The bin width and the longest chord length shown are set in the results window, and the plot updates right away. The bin width is a whole number of pixels/voxels - chord lengths are whole numbers of pixels, so this keeps the histogram free of binning artefacts. By default the plot covers 99% of the chords.
+- `Export Data as CSV`: the distribution as drawn (bin edges, centers, p(z)), or the mean chord lengths on the Mean tab of the evolution window.
 
 ### Representative Elementary Volume/Size (REV/RES)
 
@@ -179,7 +183,7 @@ This is what you'd use while actively editing the source in an editor like VS Co
 
      <img src="docs/SliceTimeEvolutionSetting.png" width="500" alt="Slice/time evolution settings dialog - selecting which SMDs to compute on an imported time series">
 
-   - `SMDs > Calculate Chord Length` (or `Calculate Chord Length Evolution`).
+   - `SMDs > Calculate Chord Length` (or `Calculate Chord Length Evolution`) - set the pixel/voxel size and unit; the bin width and the longest chord length shown are chosen in the results window.
    - `REV/RES > Calculate REV/RES` (`Ctrl+R`).
    - `Image Analysis > Calculate Minkowski Functionals` - single image or evolution, automatically detected from what's loaded.
 
@@ -307,6 +311,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
   - Scaled C2 is now C2(r)/C2(0) (was C2(r)/S2(r)), consistent with the other scaled curves
   - Faster check of whether an image is binary
   - Minkowski functionals: area/volume now count every foreground pixel/voxel (the last row, column and slice were left out), so the area and volume fractions equal the phase fraction; both are labelled "(phase fraction)" in the table, plot and CSV, and the 3D "porosity" is now called "volume fraction"
+  - Chord length: results in physical units (pixel/voxel size and unit in the settings dialog, instead of the number of bins). The bin width (in whole pixels, which removes the zigzag the old bins gave) and the longest chord length shown (default: 99% of the chords) are set in the results window. p(z) is normalized over all chords and labelled as a probability density. The single-image window gets `Export Data as CSV`, and the evolution export now saves what is drawn (it saved the histogram made during the calculation)
 - **v0.3.0** (2026-11) - Connected components, cropping and saving images
   - Connected components analysis (2D/3D) with shape measurements, a color view, and a results table that can be sorted, plotted as histograms, and used to delete components
   - `Process > Cropping > Crop Center`: largest box that lies inside a cylindrical sample

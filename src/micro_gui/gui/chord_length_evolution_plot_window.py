@@ -1,40 +1,64 @@
-import csv
+"""
+Plot window for Chord Length results across a stack (Z-slices of a volume, or time steps
+of an imported time series).
+"""
+
 import numpy as np
+import pandas as pd
 import matplotlib
 matplotlib.use('QtAgg')
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 
 from PySide6.QtWidgets import (QMainWindow, QFileDialog, QMessageBox, QTabWidget, QWidget, QVBoxLayout,
-                               QHBoxLayout, QListWidget, QListWidgetItem, QAbstractItemView,
-                               QLabel, QSpinBox)
+                               QHBoxLayout, QListWidget, QListWidgetItem, QAbstractItemView)
 
 from PySide6.QtCore import Qt
 
 
+from ..analysis.smds import chord_length_quantile
 from .save_dialog_helper import suggested_save_path, remember_save_dir
 from .plot_style import figure_size, save_figure
+from .chord_length_display import (
+    ChordDistributionControls, length_unit, per_length_unit, physical_histogram
+)
 
 class ChordLengthEvolutionPlotWindow(QMainWindow):
     """
-    "Mean Chord Length" tab: ell_via_s2 and ell_direct vs slice/time index - always shows
-    every computed slice, mirrors SliceEvolutionPlotWindow's Omega tab.
+    Two tabs:
 
-    A "Chord Length Distribution" tab (interactive slice picker) gets added in the next step.
+    - "Mean Chord Length": ell_via_s2 and ell_direct vs slice/time index - always shows
+      every computed slice, mirrors SliceEvolutionPlotWindow's Omega tab.
+    - "Chord Length Distribution": p(z) of the slices picked in the list on the left,
+      with the bin width and the longest chord length shown chosen above the plot
+      (ChordDistributionControls). The raw chord lengths of every slice are kept, so
+      changing either only re-bins them - nothing is recomputed.
+
+    Everything is shown in the unit chosen in the settings dialog (lengths x pixel size,
+    p(z) / pixel size), and exported the same way: Export Data as CSV saves the active
+    tab exactly as drawn.
     """
 
-    MAX_CHORD_LENGTH_DISPLAY = 100  # pixels/voxels - adjust if your images typically have longer/shorter chords
-
-    def __init__(self, slice_indices, results_list, axis_label = "slice", parent = None):
+    def __init__(self, slice_indices, results_list, axis_label = "slice",
+                 pixel_size: float = 1.0, unit: str = 'pixels/voxels', parent = None):
         super().__init__(parent)
 
         self.setWindowTitle(f"Chord Length {axis_label.title()} Evolution Results")
-        self.setGeometry(150, 150, 1000, 650)
+        self.setGeometry(150, 150, 1050, 680)
 
         # Just store what the thread sent us - same as SliceEvolutionPlotWindow.
         self.slice_indices = slice_indices
         self.results_list = results_list
         self.axis_label = axis_label
+
+        # The calculation is in pixels/voxels; lengths are multiplied by pixel_size (and
+        # p(z) divided by it) only for display and export.
+        self.pixel_size = pixel_size
+        self.unit = unit
+        ndim = results_list[0]['ndim']
+        self.ndim = ndim
+        self.length_unit = length_unit(unit, ndim)          # e.g. "µm", or "pixels"
+        self.per_length_unit = per_length_unit(unit, ndim)  # e.g. "µm⁻¹", or "1/pixel"
 
         # {tab_key: matplotlib Figure} - same reason as SliceEvolutionPlotWindow: lets
         # Save/Export find the right figure for whichever tab is active, by key not position.
@@ -68,23 +92,28 @@ class ChordLengthEvolutionPlotWindow(QMainWindow):
         # self.omega_dict[name], just without a per-function loop since there's only ever
         # one thing (chord length) here, not several functions to choose from.
 
-        ell_via_s2 = [r['ell_via_s2'] for r in self.results_list]
-        ell_direct = [r['ell_direct'] for r in self.results_list]
+        ell_via_s2, ell_direct = self._mean_chord_lengths()
 
         ax.plot(self.slice_indices, ell_via_s2, marker='o', label='via S2')
         ax.plot(self.slice_indices, ell_direct, marker='s', label='direct')
         ax.set_title(f"Mean Chord Length vs. {self.axis_label.title()}")
         ax.set_xlabel(self.axis_label.title())
-        ax.set_ylabel("Mean chord length")
+        ax.set_ylabel(f"Mean chord length ({self.length_unit})")
         ax.grid(alpha=0.3)
         ax.legend()
 
         self._figures['mean'] = fig
         return FigureCanvas(fig)
 
+    def _mean_chord_lengths(self):
+        """(ell_via_s2, ell_direct) of every slice, in the chosen unit."""
+        ell_via_s2 = [r['ell_via_s2'] * self.pixel_size for r in self.results_list]
+        ell_direct = [r['ell_direct'] * self.pixel_size for r in self.results_list]
+        return ell_via_s2, ell_direct
+
     def _build_distribution_tab(self):
-        """QListWidget picker (left) + a max-range control above the matplotlib axes (right),
-        both redrawing on change."""
+        """QListWidget picker (left) + the bin width / max length controls above the
+        matplotlib axes (right), both redrawing on change."""
 
         widget = QWidget()
         layout = QHBoxLayout()
@@ -99,24 +128,16 @@ class ChordLengthEvolutionPlotWindow(QMainWindow):
                                              # these differ whenever stack_labels renumbers the display
             self.slice_list.addItem(item)
 
-        # --- right side: a max-range control stacked above the plot ---
+        # --- right side: bin width + max length controls stacked above the plot ---
         right_layout = QVBoxLayout()
 
-        range_row = QHBoxLayout()
-        range_row.addWidget(QLabel("Max chord length to display:"))
-        self.max_display_spinbox = QSpinBox()
-        self.max_display_spinbox.setRange(1, 100000)
-        # MAX_CHORD_LENGTH_DISPLAY is now just the STARTING value shown here - the user can
-        # change it live from this spinbox, that's the whole point of this control.
-        self.max_display_spinbox.setValue(self.MAX_CHORD_LENGTH_DISPLAY)
-        self.max_display_spinbox.setToolTip(
-            "Chord lengths beyond this are excluded from the histogram (not just cropped from "
-            "the view) - lowering it gives more bin resolution to the meaningful part of the "
-            "distribution instead of wasting it on a long, sparse tail."
+        # Default longest length shown: covers 99% of the chords of every slice, so a long,
+        # sparse tail doesn't squeeze the meaningful part of the distribution.
+        default_max_px = max(chord_length_quantile(r['chords']) for r in self.results_list)
+        self.distribution_controls = ChordDistributionControls(
+            self.pixel_size, self.unit, self.ndim, default_max_px
         )
-        range_row.addWidget(self.max_display_spinbox)
-        range_row.addStretch()  # keeps the label+spinbox pinned to the left instead of spreading out
-        right_layout.addLayout(range_row)
+        right_layout.addWidget(self.distribution_controls)
 
         # --- the plot: created BEFORE connecting either signal below, so self.ax_dist already
         # exists by the time the default-selection lines trigger the first redraw ---
@@ -132,7 +153,7 @@ class ChordLengthEvolutionPlotWindow(QMainWindow):
         layout.addWidget(right_widget, stretch=3)
 
         self.slice_list.itemSelectionChanged.connect(self._redraw_distribution)
-        self.max_display_spinbox.valueChanged.connect(self._redraw_distribution)
+        self.distribution_controls.changed.connect(self._redraw_distribution)
 
          # Pre-select first/middle/last so the tab isn't blank when it first opens. Each
         # setSelected(True) call fires itemSelectionChanged immediately, so _redraw_distribution
@@ -157,9 +178,7 @@ class ChordLengthEvolutionPlotWindow(QMainWindow):
             self.fig_dist.canvas.draw_idle()
             return
 
-        nbins = len(self.results_list[0]['z'])   # reuse whatever bin count you configured in the dialog
-        max_display = self.max_display_spinbox.value()   # live value from the spinbox, not the class constant
-        bin_width = max_display / nbins
+        bin_width = self.distribution_controls.bin_width_px() * self.pixel_size  # in the chosen unit
 
         # "Telescoping" widths, like plt.hist's rwidth: every selected slice shares the SAME
         # bin centers (no offset), but each one gets a narrower bar than the last, from 0.9x
@@ -174,12 +193,11 @@ class ChordLengthEvolutionPlotWindow(QMainWindow):
 
         for color_i, item in enumerate(selected_items):
             i = item.data(Qt.UserRole)          # position into self.results_list
-            result = self.results_list[i]
 
-            # Re-histogram from the raw chords over a SHARED range/bin-count - unlike
-            # result['z']/result['p_z'], this guarantees every selected slice lands on the
-            # exact same bin positions, which is what makes the nested bars below line up.
-            p_z, edges = np.histogram(result['chords'], bins=nbins, range=(0, max_display), density=True)
+            # Re-histogram from the raw chords with the SHARED bin width and max length -
+            # every selected slice lands on the exact same bins, which is what makes the
+            # nested bars below line up.
+            edges, p_z = self._histogram(i)
             z = 0.5 * (edges[:-1] + edges[1:])
 
             self.ax_dist.bar(
@@ -191,15 +209,56 @@ class ChordLengthEvolutionPlotWindow(QMainWindow):
                 label=f"{self.axis_label} {self.slice_indices[i]}",
             )
 
-        unit = 'pixels' if self.results_list[0]['ndim'] == 2 else 'voxels'
-        self.ax_dist.set_title("Chord-Length Distribution (selected slices)")
-        self.ax_dist.set_xlabel(f"Chord length ({unit})")
-        self.ax_dist.set_ylabel("$p(z)$")
-        self.ax_dist.set_xlim(0, max_display)
+        self.ax_dist.set_title(f"Chord-Length Distribution (selected {self.axis_label}s)")
+        self.ax_dist.set_xlabel(f"Chord length z ({self.length_unit})")
+        self.ax_dist.set_ylabel(f"Probability density p(z) ({self.per_length_unit})")
+        self.ax_dist.set_xlim(0, edges[-1])
         self.ax_dist.grid(alpha=0.3)
         self.ax_dist.legend()
 
         self.fig_dist.canvas.draw_idle()   # tell Qt to actually repaint - plot()/clear() alone don't
+
+    def _histogram(self, i):
+        """(edges, p_z) of slice `i` (position in results_list) as drawn - with the current
+        bin width and max length, in the chosen unit."""
+        return physical_histogram(self.results_list[i]['chords'],
+                                  self.distribution_controls.bin_width_px(),
+                                  self.distribution_controls.max_length_px(), self.pixel_size)
+
+    def _selected_positions(self):
+        """Positions in results_list of the slices selected in the list, in list order."""
+        return sorted(item.data(Qt.UserRole) for item in self.slice_list.selectedItems())
+
+    def mean_table(self) -> pd.DataFrame:
+        """The Mean Chord Length tab as a table: one row per slice/time step."""
+        ell_via_s2, ell_direct = self._mean_chord_lengths()
+        return pd.DataFrame({
+            self.axis_label: self.slice_indices,
+            f"ell_via_s2 ({self.length_unit})": ell_via_s2,
+            f"ell_direct ({self.length_unit})": ell_direct,
+        })
+
+    def distribution_table(self) -> pd.DataFrame:
+        """
+        The Distribution tab exactly as drawn: one row per bin - where it starts and ends
+        and its center - then one p(z) column per selected slice/time step. Every selected
+        slice uses the same bins, so they share these columns.
+        """
+        u = self.length_unit
+        positions = self._selected_positions()
+        if positions:
+            edges, _ = self._histogram(positions[0])
+        else:  # nothing selected: just the bins
+            edges, _ = physical_histogram([], self.distribution_controls.bin_width_px(),
+                                          self.distribution_controls.max_length_px(), self.pixel_size)
+        table = {
+            f"chord_length_from ({u})": edges[:-1],
+            f"chord_length_to ({u})": edges[1:],
+            f"chord_length_center ({u})": 0.5 * (edges[:-1] + edges[1:]),
+        }
+        for i in positions:
+            table[f"p_z {self.axis_label} {self.slice_indices[i]} ({self.per_length_unit})"] = self._histogram(i)[1]
+        return pd.DataFrame(table)
 
 
 
@@ -245,6 +304,11 @@ class ChordLengthEvolutionPlotWindow(QMainWindow):
                 QMessageBox.critical(self, "Error", f"Failed to save plot:\n{str(e)}")
 
     def export_csv(self):
+        """
+        File > Export Data as CSV: the active tab exactly as drawn, in the chosen unit -
+        the mean chord lengths of every slice (mean_table), or the distributions of the
+        selected slices with the current bins (distribution_table).
+        """
         key = self._current_tab_key()
         file_path, _ = QFileDialog.getSaveFileName(
 
@@ -259,24 +323,10 @@ class ChordLengthEvolutionPlotWindow(QMainWindow):
             file_path += '.csv'
 
         try:
-            with open(file_path, 'w', newline='', encoding='utf-8') as csvfile:
-                writer = csv.writer(csvfile, delimiter=';')
-                # only 'mean' exists so far - the distribution tab's branch gets added
-                # to this same if/else next step, same shape as SliceEvolutionPlotWindow's
-                # export_csv (which branches on 'omega' vs. everything else).
-                if key == 'mean':
-                    writer.writerow([self.axis_label, 'ell_via_s2', 'ell_direct'])
-                    for idx, result in zip(self.slice_indices, self.results_list):
-                        writer.writerow([idx, np.round(result['ell_via_s2'], 4), np.round(result['ell_direct'], 4)])
-                else:
-                    # only the currently SELECTED slices - matches what's actually drawn
-                    writer.writerow([self.axis_label, 'z', 'p_z'])
-                    for item in self.slice_list.selectedItems():
-                        i = item.data(Qt.UserRole)
-                        result = self.results_list[i]
-                        for z_val, p_val in zip(result['z'], result['p_z']):
-                            writer.writerow([self.slice_indices[i], np.round(z_val, 4), np.round(p_val, 6)])
-
+            table = self.mean_table() if key == 'mean' else self.distribution_table()
+            # 6 significant digits: p(z) per nm can be as small as 1e-5.
+            # utf-8-sig: the byte-order mark makes Excel read the units (e.g. µm⁻¹) correctly.
+            table.to_csv(file_path, sep=';', index=False, float_format='%.6g', encoding='utf-8-sig')
             remember_save_dir(file_path)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to export CSV:\n{str(e)}")
@@ -290,10 +340,10 @@ class ChordLengthEvolutionPlotWindow(QMainWindow):
 
 
 # _redraw_distribution is connected once, in _build_distribution_tab,
-#  but gets called every time the selection changes for the rest of the window's life —
-#  that's the whole "interactive, no recomputation" behavior you asked for at the start: 
-# self.results_list already has every slice's PDF sitting in memory, so toggling the picker only re-draws, 
-# it never re-runs compute_chord_length_result.
+#  but gets called every time the selection, the bin width or the max length changes for the
+#  rest of the window's life — that's the whole "interactive, no recomputation" behavior:
+# self.results_list already has every slice's raw chord lengths sitting in memory, so toggling
+# the picker or the controls only re-bins and re-draws, it never re-runs compute_chord_length_result.
 
         
 

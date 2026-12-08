@@ -175,11 +175,11 @@ class ChordLengthThread(QThread):
     finished = Signal(dict)  # emits the single result dict from compute_chord_length_result
     error = Signal(str)      # emits a message if something goes wrong, instead of crashing the thread
 
-    def __init__(self, image_data, num_points, nbins):
+    def __init__(self, image_data, num_points):
         super().__init__()
         self.image_data = image_data
         self.num_points = num_points # from the settings dialog - S2 slope fit window
-        self.nbins = nbins           # from the settings dialog - histogram bin count
+        # No bin count: the results window bins the raw chord lengths itself.
 
     def run(self):
 
@@ -188,7 +188,6 @@ class ChordLengthThread(QThread):
                 self.image_data,
                 phase = 1,
                 num_points = self.num_points,
-                nbins = self.nbins
             )
 
             self.finished.emit(result) # success: hand the dict back to the GUI thread
@@ -208,14 +207,13 @@ class ChordLengthEvolutionThread(QThread):
     error = Signal(str)
     progress = Signal(int, int)  # (completed, total)
 
-    def __init__(self, image_data, step: int, num_points: int, nbins: int,
+    def __init__(self, image_data, step: int, num_points: int,
                  stack_labels = None, reverse: bool = False):
 
         super().__init__()
         self.image_data = image_data
         self.step = step
         self.num_points = num_points
-        self.nbins = nbins
         self.stack_labels = stack_labels
         self.reverse = reverse
 
@@ -248,7 +246,6 @@ class ChordLengthEvolutionThread(QThread):
                     self.image_data[pos],
                     phase = 1,
                     num_points= self.num_points,
-                    nbins= self.nbins,
                 )
                 results_list.append(result)
                 self.progress.emit(i + 1, total)
@@ -269,7 +266,7 @@ class ChordLengthEvolutionStreamingThread(QThread):
     error = Signal(str)
     progress = Signal(int, int)  # (completed, total)
 
-    def __init__(self, volume_sources, step: int, num_points: int, nbins: int,
+    def __init__(self, volume_sources, step: int, num_points: int,
                  stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None):
         super().__init__()
         self.volume_sources = volume_sources
@@ -278,7 +275,6 @@ class ChordLengthEvolutionStreamingThread(QThread):
         self.foreground_value = foreground_value
         self.step = step
         self.num_points = num_points
-        self.nbins = nbins
         self.stack_labels = stack_labels
         self.reverse = reverse
 
@@ -302,7 +298,7 @@ class ChordLengthEvolutionStreamingThread(QThread):
                 volume = load_volume(self.volume_sources[pos], crop_box=self.crop_box,
                                      foreground_value=self.foreground_value)
                 result = compute_chord_length_result(
-                    volume, phase=1, num_points=self.num_points, nbins=self.nbins,
+                    volume, phase=1, num_points=self.num_points,
                 )
                 results_list.append(result)
                 self.progress.emit(i + 1, total)
@@ -2866,9 +2862,7 @@ class ImageViewer(QMainWindow):
         if self.current_image_data is None:
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
-        # Chord Length evolution across a stack isn't built yet - for now, just refuse
-        # rather than silently doing the wrong thing on a stack. This gets swapped for a
-        # redirect to open_chord_length_evolution_dialog() once that piece exists.
+        # A time series gets one result per time step - the evolution dialog handles that.
         if self.data_mode in ('time_series', '4d_time_series_streaming'):
             self.open_chord_length_evolution_dialog()
             return
@@ -2888,12 +2882,16 @@ class ImageViewer(QMainWindow):
         self.status_bar.showMessage("Calculating chord length...")
         QApplication.processEvents()  # force the UI to repaint before the (blocking) thread start
 
+        # The unit the results window shows lengths in (the calculation itself is in pixels),
+        # kept on self for on_chord_length_finished.
+        self._chord_length_pixel_size = dialog.get_resolution()
+        self._chord_length_unit = dialog.get_unit()
+
         # Keep the thread on self - if it were a local variable, Python could garbage-collect
         # it mid-run since nothing else holds a reference, silently killing the calculation.
         self.chord_length_thread = ChordLengthThread(
             self.current_image_data,
             dialog.get_num_points(),
-            dialog.get_nbins(), 
         )
         self.chord_length_thread.finished.connect(self.on_chord_length_finished)
         self.chord_length_thread.error.connect(self.on_chord_length_error)
@@ -2903,7 +2901,9 @@ class ImageViewer(QMainWindow):
         """Handle completion of Chord Length calculation - runs on the GUI thread."""
         self.progress_bar.setVisible(False)
 
-        chord_length_window = ChordLengthPlotWindow(result, self)
+        chord_length_window = ChordLengthPlotWindow(
+            result, pixel_size=self._chord_length_pixel_size, unit=self._chord_length_unit, parent=self
+        )
         self.plot_windows.append(chord_length_window) # keeps a reference so it isn't garbage-collected
         chord_length_window.show()
 
@@ -2953,13 +2953,15 @@ class ImageViewer(QMainWindow):
         # Stash the axis label on self so on_chord_length_evolution_finished (below) can use
         # it too - same reason open_slice_evolution_dialog does this for _evolution_axis_label.
         self._chord_length_axis_label = axis_label
+        # Same for the unit the results window shows lengths in (the calculation is in pixels).
+        self._chord_length_pixel_size = dialog.get_resolution()
+        self._chord_length_unit = dialog.get_unit()
 
         if streaming:
             self.chord_length_evolution_thread = ChordLengthEvolutionStreamingThread(
                 self.current_volume_sources,
                 dialog.get_step(),
                 dialog.get_num_points(),
-                dialog.get_nbins(),
                 stack_labels= self.stack_labels,
                 reverse = dialog.get_reverse_direction(),
                 # the series crop/binarization, applied to each volume as it loads
@@ -2971,7 +2973,6 @@ class ImageViewer(QMainWindow):
                 self.current_image_data,
                 dialog.get_step(),
                 dialog.get_num_points(),
-                dialog.get_nbins(),
                 stack_labels= self.stack_labels,
                 reverse = dialog.get_reverse_direction()
             )
@@ -2987,7 +2988,8 @@ class ImageViewer(QMainWindow):
         self.progress_bar.setMaximum(0)  # restore indeterminate default for other calculations
 
         window = ChordLengthEvolutionPlotWindow(
-            slice_indices, results_list, axis_label = self._chord_length_axis_label, parent=self
+            slice_indices, results_list, axis_label = self._chord_length_axis_label,
+            pixel_size=self._chord_length_pixel_size, unit=self._chord_length_unit, parent=self
         )
 
         self.plot_windows.append(window)

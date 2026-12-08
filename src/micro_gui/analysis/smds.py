@@ -2240,6 +2240,63 @@ def chord_pdf(chords, nbins=40):
     return z, p_z, mean_chord
 
 
+def chord_histogram(chords, bin_width=1, max_length=None):
+    """
+    Chord-length PDF p(z) on bins that each hold the same number of possible lengths -
+    what the chord length result windows draw and export.
+
+    Chords measured on a pixel grid are whole numbers (1, 2, 3, ... pixels). Bins of a
+    fractional width (e.g. 40 bins over 0-100 px = 2.5 px) would alternately hold 2 and 3
+    possible lengths, and even a perfectly flat distribution would come out as a zigzag
+    of +-20%. Here every bin holds exactly `bin_width` lengths: bin k covers the lengths
+    k*bin_width + 1 ... (k+1)*bin_width, so its edges lie halfway between whole numbers.
+
+    p(z) is normalized over ALL chords, including those longer than max_length, so its
+    values don't change with how much of the distribution is shown - the bars together
+    hold the fraction of chords up to max_length.
+
+    Args:
+        chords: chord lengths in pixels/voxels (whole numbers), e.g. from sample_chords_nd.
+        bin_width: width of every bin, in whole pixels (at least 1).
+        max_length: longest chord length to include, in pixels - rounded up to a whole
+            number of bins. None = the longest chord.
+
+    Returns:
+        (edges, p_z): the n+1 bin edges and the n densities, in pixel units. For physical
+        units multiply the edges by the pixel size and divide p_z by it.
+    """
+    chords = np.asarray(chords)
+    bin_width = int(bin_width)
+    if bin_width < 1:
+        raise ValueError(f"bin_width must be a whole number of pixels >= 1, got {bin_width}.")
+    if max_length is None:
+        max_length = chords.max() if chords.size else 1
+    n_bins = max(1, int(np.ceil(max_length / bin_width)))
+    edges = 0.5 + bin_width * np.arange(n_bins + 1)
+
+    counts, _ = np.histogram(chords, bins=edges)
+    if chords.size == 0:
+        return edges, counts.astype(float)  # no chords at all: an empty (all-zero) distribution
+    return edges, counts / (chords.size * bin_width)
+
+
+def chord_length_quantile(chords, fraction=0.99):
+    """
+    The shortest whole chord length (in pixels) that at least `fraction` of the chords
+    don't exceed - e.g. a default for the longest chord length to show, which leaves out
+    only a long, sparse tail. Counts the whole-number lengths with np.bincount, which is
+    much faster than sorting millions of chords of a large 3D volume.
+
+    Returns 1 if there are no chords.
+    """
+    chords = np.asarray(chords)
+    if chords.size == 0:
+        return 1
+    counts = np.bincount(np.rint(chords).astype(np.int64))
+    covered = np.cumsum(counts)
+    return max(1, int(np.searchsorted(covered, fraction * chords.size)))
+
+
 # ==============================================================
 # CONVENIENCE: run both methods and compare, for ONE phase of interest
 # ==============================================================
@@ -2293,14 +2350,19 @@ def compute_chord_length_result(image: np.ndarray, phase: int = 1,
         num_points, dr: passed to chord_length_from_S2().
         nbins: passed to chord_pdf().
 
+    Every length is in pixels/voxels (the GUI asks for the pixel size separately and
+    scales the results only for display and export).
+
     Returns
     -------
     dict with keys:
         'phase': the phase computed (currently always 1)
         'ell_via_s2': mean chord length from the S2 slope at r=0
         'ell_direct': mean chord length from direct run-length sampling
-        'chords': raw chord lengths (np.ndarray), for CSV export
-        'z', 'p_z': chord-length PDF bin centers / density
+        'chords': raw chord lengths (np.ndarray) - the result windows bin these
+            themselves (chord_histogram), so the bins can be changed without recomputing
+        'z', 'p_z': a quick chord-length PDF with `nbins` bins over the whole range
+            (chord_pdf) - not used by the GUI
     """
     # Guard rather than silently computing a wrong number: the periodic S2 functions
     # always measure the foreground phase, so any other `phase` here would give an

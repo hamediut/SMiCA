@@ -4,7 +4,7 @@ Dialog for single-image Chord Length calculation settings.
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QSpinBox, QPushButton, QGroupBox, QFormLayout
+    QSpinBox, QDoubleSpinBox, QComboBox, QPushButton, QGroupBox, QFormLayout
 )
 
 
@@ -12,16 +12,19 @@ class ChordLengthSettingsDialog(QDialog):
     """
     Dialog to configure the Chord Length calculation for the current 2D/3D image.
 
-    Only two numeric parameters (num_points, nbins) - no phase selector, since the
-    calculation always runs on the foreground phase (pixel value 1). Same
-    QFormLayout numeric-dialog pattern as REVSettingsDialog.
+    Parameters: num_points (S2 slope fit) and the pixel/voxel size + unit the results are
+    shown in - no phase selector, since the calculation always runs on the foreground
+    phase (pixel value 1). The histogram bins are chosen in the results window instead,
+    where they can be changed without recomputing. Same QFormLayout numeric-dialog
+    pattern as REVSettingsDialog.
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
 
         self.num_points = None  # will hold the chosen values after OK
-        self.nbins = None
+        self.resolution = None
+        self.unit = None
 
         self.setWindowTitle("Chord Length Calculation Settings")
         self.setModal(True)
@@ -55,11 +58,26 @@ class ChordLengthSettingsDialog(QDialog):
         )
         form_layout.addRow("num_points (S2 slope fit):", self.num_points_spinbox)
 
-        self.nbins_spinbox = QSpinBox()
-        self.nbins_spinbox.setRange(5, 500)
-        self.nbins_spinbox.setValue(40)
-        self.nbins_spinbox.setToolTip("Number of histogram bins for the chord-length distribution.")
-        form_layout.addRow("Distribution bins:", self.nbins_spinbox)
+
+        # Pixel/voxel size + unit: the same fields as the Minkowski settings. The chords are
+        # measured in pixels; the result windows multiply every length by this size.
+        self.resolution_spinbox = QDoubleSpinBox()
+        self.resolution_spinbox.setRange(0.0001, 100000.0)
+        self.resolution_spinbox.setDecimals(4)
+        self.resolution_spinbox.setValue(1.0)
+        self.resolution_spinbox.setToolTip(
+            "Physical size of one pixel/voxel (isotropic). Chord lengths are shown in this "
+            "unit - leave at 1.0 with 'pixels/voxels' for results in pixel/voxel units."
+        )
+        form_layout.addRow("Pixel/voxel size:", self.resolution_spinbox)
+
+        self.unit_combo = QComboBox()
+        self.unit_combo.addItems(['\u00b5m', 'mm', 'nm', 'pixels/voxels'])
+        self.unit_combo.setToolTip(
+            "Physical unit the pixel/voxel size above is expressed in - a label for the plot "
+            "axes and CSV columns, no conversion is applied."
+        )
+        form_layout.addRow("Unit:", self.unit_combo)
 
         settings_group.setLayout(form_layout)
         layout.addWidget(settings_group)
@@ -80,11 +98,16 @@ class ChordLengthSettingsDialog(QDialog):
     def _accept(self):
         """No validation needed - the spin boxes already constrain the ranges."""
         self.num_points = self.num_points_spinbox.value()
-        self.nbins = self.nbins_spinbox.value()
+        self.resolution = self.resolution_spinbox.value()
+        self.unit = self.unit_combo.currentText()
         self.accept()
 
     def get_num_points(self):
         return self.num_points
 
-    def get_nbins(self):
-        return self.nbins
+    def get_resolution(self):
+        """Pixel/voxel size, in the unit from get_unit()."""
+        return self.resolution
+
+    def get_unit(self):
+        return self.unit

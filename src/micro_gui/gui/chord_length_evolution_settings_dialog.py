@@ -1,21 +1,22 @@
 """
-Dialog for configuring the Chord Length calculation across a stack (2D time-series of
-slices, or a time-series of 3D volumes) - the "evolution" counterpart to
+Dialog for configuring the Chord Length calculation across a stack (Z-slices of a volume,
+a 2D time series, or a time series of 3D volumes) - the "evolution" counterpart to
 ChordLengthSettingsDialog.
 """
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QSpinBox, QComboBox, QPushButton, QGroupBox, QFormLayout
+    QSpinBox, QDoubleSpinBox, QComboBox, QPushButton, QGroupBox, QFormLayout
 )
 
 
 class ChordLengthEvolutionSettingsDialog(QDialog):
     """
     Lets the user pick a step size (skip slices for speed) and direction, plus the same
-    num_points/nbins parameters as the single-image dialog. Which SPECIFIC slices get
-    overlaid in the distribution plot is decided later, interactively, in the plot
-    window - not here (this dialog only controls what gets COMPUTED).
+    num_points and pixel/voxel size + unit as the single-image dialog. Which SPECIFIC
+    slices get overlaid in the distribution plot, and its bins, are decided later,
+    interactively, in the plot window - not here (this dialog only controls what gets
+    COMPUTED, and the unit it is shown in).
     """
 
     def __init__(self, n_slices : int, axis_label: str = "slice", parent = None):
@@ -28,7 +29,8 @@ class ChordLengthEvolutionSettingsDialog(QDialog):
         self.step = None
         self.reverse_direction = None
         self.num_points = None
-        self.nbins = None
+        self.resolution = None
+        self.unit = None
 
         self.setWindowTitle("Chord Length Evolution Settings")
         self.setModal(True)
@@ -67,7 +69,7 @@ class ChordLengthEvolutionSettingsDialog(QDialog):
         direction_row.addWidget(self.direction_combo, stretch = 1)
         layout.addLayout(direction_row)
 
-        # --- num_points/nbins: same fields as ChordLengthSettingsDialog --
+        # --- num_points + pixel size/unit: same fields as ChordLengthSettingsDialog --
 
         setting_group = QGroupBox("Chord Length Settings")
         form_layout = QFormLayout()
@@ -81,11 +83,26 @@ class ChordLengthEvolutionSettingsDialog(QDialog):
         )
         form_layout.addRow("num_points (S2 slope fit):", self.num_points_spinbox)
 
-        self.nbins_spinbox = QSpinBox()
-        self.nbins_spinbox.setRange(5, 500)
-        self.nbins_spinbox.setValue(40)
-        self.nbins_spinbox.setToolTip("Number of histogram bins for each slice's chord-length distribution.")
-        form_layout.addRow("Distribution bins:", self.nbins_spinbox)
+
+        # Pixel/voxel size + unit: the same fields as the Minkowski settings. The chords are
+        # measured in pixels; the result windows multiply every length by this size.
+        self.resolution_spinbox = QDoubleSpinBox()
+        self.resolution_spinbox.setRange(0.0001, 100000.0)
+        self.resolution_spinbox.setDecimals(4)
+        self.resolution_spinbox.setValue(1.0)
+        self.resolution_spinbox.setToolTip(
+            "Physical size of one pixel/voxel (isotropic). Chord lengths are shown in this "
+            "unit - leave at 1.0 with 'pixels/voxels' for results in pixel/voxel units."
+        )
+        form_layout.addRow("Pixel/voxel size:", self.resolution_spinbox)
+
+        self.unit_combo = QComboBox()
+        self.unit_combo.addItems(['\u00b5m', 'mm', 'nm', 'pixels/voxels'])
+        self.unit_combo.setToolTip(
+            "Physical unit the pixel/voxel size above is expressed in - a label for the plot "
+            "axes and CSV columns, no conversion is applied."
+        )
+        form_layout.addRow("Unit:", self.unit_combo)
 
         setting_group.setLayout(form_layout)
 
@@ -106,7 +123,8 @@ class ChordLengthEvolutionSettingsDialog(QDialog):
         self.step = self.step_spinbox.value()
         self.reverse_direction =  self.direction_combo.currentData()
         self.num_points = self.num_points_spinbox.value()
-        self.nbins = self.nbins_spinbox.value()
+        self.resolution = self.resolution_spinbox.value()
+        self.unit = self.unit_combo.currentText()
         self.accept()
 
     def get_step(self):
@@ -118,8 +136,12 @@ class ChordLengthEvolutionSettingsDialog(QDialog):
     def get_num_points(self):
         return self.num_points
 
-    def get_nbins(self):
-        return self.nbins
+    def get_resolution(self):
+        """Pixel/voxel size, in the unit from get_unit()."""
+        return self.resolution
+
+    def get_unit(self):
+        return self.unit
 
 
 
