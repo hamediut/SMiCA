@@ -92,11 +92,10 @@ def test_parent_folder_switches_to_subfolder_mode(qapp, monkeypatch, messages, p
 
 def test_ok_returns_one_slice_list_per_time_step_in_z_order(qapp, monkeypatch, messages, parent_folder):
     dialog = open_dialog(monkeypatch, parent_folder)
-    dialog.low_memory_checkbox.setChecked(True)
     dialog._accept()
 
     assert dialog.result() == ImportSequenceDialog.Accepted
-    assert dialog.get_is_3d_volumes() and dialog.get_low_memory_mode()
+    assert dialog.get_is_3d_volumes()
     assert dialog.get_sorted_values() == [0, 5, 10]
 
     sources = dialog.get_volume_sources()
@@ -132,28 +131,29 @@ def test_unchecked_subfolders_are_left_out(qapp, monkeypatch, messages, parent_f
     assert len(dialog.get_volume_sources()) == 2
 
 
-def test_different_slice_counts_need_low_memory_mode(qapp, monkeypatch, messages, parent_folder):
+def test_different_slice_counts_ask_first(qapp, monkeypatch, messages, parent_folder):
     tifffile.imwrite(parent_folder / "t_5" / "slice_11.tif", np.zeros((4, 6), dtype=np.uint16))
     dialog = open_dialog(monkeypatch, parent_folder)
     assert table_column(dialog, 3) == ["3", "4", "3"]
 
-    # Without low-memory mode the volumes would have to be stacked - refused up front.
-    dialog._accept()
-    assert messages == [("warning", "Different Slice Counts")]
-    assert dialog.result() != ImportSequenceDialog.Accepted
-    assert dialog.get_volume_sources() is None
-
-    # In low-memory mode the user is asked, and "No" keeps the dialog open.
-    dialog.low_memory_checkbox.setChecked(True)
+    # The user is asked, and "No" keeps the dialog open.
     messages.answer = QMessageBox.No
     dialog._accept()
-    assert messages[-1] == ("question", "Different Slice Counts")
+    assert messages == [("question", "Different Slice Counts")]
     assert dialog.result() != ImportSequenceDialog.Accepted
+    assert dialog.get_volume_sources() is None
 
     messages.answer = QMessageBox.Yes
     dialog._accept()
     assert dialog.result() == ImportSequenceDialog.Accepted
     assert [len(paths) for paths in dialog.get_volume_sources()] == [3, 4, 3]
+
+
+def test_note_on_loading_shown_only_for_3d_time_steps(qapp, monkeypatch, messages, parent_folder):
+    dialog = open_dialog(monkeypatch, parent_folder)   # subfolder mode
+    assert dialog.volumes_note.isVisibleTo(dialog)
+    dialog.radio_2d.setChecked(True)
+    assert not dialog.volumes_note.isVisibleTo(dialog)
 
 
 def test_switching_back_to_files_rescans_the_folder(qapp, monkeypatch, messages, parent_folder):

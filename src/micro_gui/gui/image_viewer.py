@@ -197,8 +197,9 @@ class ChordLengthThread(QThread):
 
 class ChordLengthEvolutionThread(QThread):
     """
-    Computes Chord Length independently on every slice/time-step of a stack (2D
-    time-series of slices, or a time-series of 3D volumes).
+    Computes Chord Length independently on every slice/time-step of a stack (the
+    Z-slices of a 3D volume, or a 2D time series). Time series of 3D volumes use
+    ChordLengthEvolutionStreamingThread.
     """
     # Just two things, unlike SliceEvolutionThread's 5 - no omega/delta-omega here,
     # and no separate raw/scaled split (compute_chord_length_result returns one dict).
@@ -237,10 +238,8 @@ class ChordLengthEvolutionThread(QThread):
             else:
                 slice_indices = array_positions
 
-            # One compute_chord_length_result() call per kept slice. self.image_data[pos]
-            # is a 2D image (2D time-series) or a 3D volume (4D time-series of volumes) -
-            # compute_chord_length_result already branches on .ndim internally, so unlike
-            # SliceEvolutionThread we don't need to pick a function based on self.image_data.ndim.
+            # One compute_chord_length_result() call per kept slice - self.image_data[pos]
+            # is a 2D image.
 
             total = len(array_positions)
             results_list = []
@@ -261,9 +260,9 @@ class ChordLengthEvolutionThread(QThread):
 
 class ChordLengthEvolutionStreamingThread(QThread):
     """
-    Streaming counterpart to ChordLengthEvolutionThread - loads, computes, and discards
-    ONE volume at a time from a list of volume sources (see load_volume), instead of
-    requiring the whole 4D stack to already be loaded in memory.
+    Chord length evolution of a 4D time series (one 3D volume per time step) - loads,
+    computes, and discards ONE volume at a time from a list of volume sources (see
+    load_volume), so the whole 4D stack never has to be in memory.
     """
 
     finished = Signal(list, list)
@@ -316,23 +315,22 @@ class ChordLengthEvolutionStreamingThread(QThread):
 class MinkowskiEvolutionThread(QThread):
 
     """
-    Computes Minkowski functionals independently on every slice/time-step of a
-    stack. Mirrors ChordLengthEvolutionThread's structure - the only real
-    difference is picking minkowski_2d vs minkowski_3d once, based on whether
-    each entry in the stack is a 2D slice or a 3D volume.
+    Computes 2D Minkowski functionals (minkowski_2d) independently on every slice/time-step
+    of a stack - the Z-slices of a 3D volume, or a 2D time series. Mirrors
+    ChordLengthEvolutionThread's structure. Time series of 3D volumes use
+    MinkowskiEvolutionStreamingThread.
     """
 
     finished = Signal(list, list) # (slice_indices, results_list)
     error = Signal(str)
     progress = Signal(int, int)  # (completed, total)
 
-    def __init__(self, image_data, step: int, resolution: float, is_3d: bool,
+    def __init__(self, image_data, step: int, resolution: float,
                  stack_labels=None, reverse: bool = False):
         super().__init__()
         self.image_data = image_data
         self.step = step
         self.resolution = resolution
-        self.is_3d = is_3d
         self.stack_labels = stack_labels
         self.reverse = reverse
 
@@ -352,12 +350,10 @@ class MinkowskiEvolutionThread(QThread):
             else:
                 slice_indices = array_positions
 
-            compute = minkowski_3d if self.is_3d else minkowski_2d
-
             total = len(array_positions)
             results_list = []
             for i, pos in enumerate(array_positions):
-                results_list.append(compute(self.image_data[pos], res=self.resolution))
+                results_list.append(minkowski_2d(self.image_data[pos], res=self.resolution))
                 self.progress.emit(i + 1, total)
 
             
@@ -371,16 +367,14 @@ class MinkowskiEvolutionThread(QThread):
 
 class MinkowskiEvolutionStreamingThread(QThread):
     """
-    Streaming counterpart to MinkowskiEvolutionThread - for a 4D time series that
-    was imported as a list of volume sources (one 3D volume per time step - a
-    multi-page TIFF or a subfolder of slices, see load_volume) instead of
-    eagerly loaded and stacked into one big in-memory array. Loads, computes, and
-    discards ONE volume at a time, so peak memory is one volume's worth regardless
-    of how many time steps there are - this is what makes datasets too large to
-    fit in RAM as a single 4D array tractable at all.
+    Minkowski functionals evolution of a 4D time series, imported as a list of volume
+    sources (one 3D volume per time step - a multi-page TIFF or a subfolder of slices,
+    see load_volume). Loads, computes, and discards ONE volume at a time, so peak memory
+    is one volume's worth regardless of how many time steps there are - this is what
+    makes datasets too large to fit in RAM as a single 4D array tractable at all.
 
-    Always 3D (minkowski_3d) - streaming mode exists specifically for "many large
-    3D volumes", where a 2D time-series wouldn't hit the same memory ceiling.
+    Always 3D (minkowski_3d); a 2D time series is small enough to be in memory and uses
+    MinkowskiEvolutionThread.
     """
 
     finished = Signal(list, list)  # (slice_indices, results_list)
@@ -524,8 +518,9 @@ class MeasurementsThread(QThread):
 
 class SliceEvolutionThread(QThread):
     """
-    Computes 2D polytope functions independently on every slice/time-step of a 3D stack,
-    then derives the Omega/Delta-Omega evolution metrics from those per-slice curves.
+    Computes 2D polytope functions independently on every slice/time-step of a 3D stack
+    (the Z-slices of a volume, or a 2D time series), then derives the Omega/Delta-Omega
+    evolution metrics from those per-slice curves.
     """
     # Signal carries everything the plot window needs: which slice/time indices were used,
     # the raw+scaled curves for each of them, and the two Omega-family metric dicts.
@@ -577,16 +572,13 @@ class SliceEvolutionThread(QThread):
 
             # Compute the curves for every slice we're keeping, one call per slice - always
             # indexed by array POSITION, never by the display numbers above. Each "slice" is
-            # either a 2D image (2D time series) or a 3D volume (4D data, self.image_data.ndim
-            # == 4) - pick the matching curve function once, rather than re-checking per slice.
-            
-            compute_curves = compute_3d_polytope_curves if self.image_data.ndim ==4 else compute_2d_polytope_curves
-
+            # a 2D image: a Z-slice of a 3D volume, or one time step of a 2D time series.
+            # (Time series of 3D volumes use SliceEvolutionStreamingThread.)
             total = len(array_positions)
             raw_curves_list = []
             scaled_curves_list = []
             for i, pos in enumerate(array_positions):
-                raw, scaled = compute_curves(self.image_data[pos], self.selected_polytopes)
+                raw, scaled = compute_2d_polytope_curves(self.image_data[pos], self.selected_polytopes)
                 raw_curves_list.append(raw)
                 scaled_curves_list.append(scaled)
                 self.progress.emit(i + 1, total)
@@ -620,14 +612,11 @@ class SliceEvolutionThread(QThread):
 
 class SliceEvolutionStreamingThread(QThread):
     """
-    Streaming counterpart to SliceEvolutionThread - for a 4D time series imported as a
-    list of volume sources (one 3D volume per time step - a multi-page TIFF or a
-    subfolder of slices, see load_volume) instead of eagerly loaded and
-    stacked into one big in-memory array. Loads, computes, and discards ONE volume at a
-    time - same reasoning as MinkowskiEvolutionStreamingThread.
-
-    Always 3D (compute_3d_polytope_curves) - streaming mode only exists for "many large
-    3D volumes".
+    SMD evolution of a 4D time series, imported as a list of volume sources (one 3D
+    volume per time step - a multi-page TIFF or a subfolder of slices, see load_volume).
+    Loads, computes, and discards ONE volume at a time - same reasoning as
+    MinkowskiEvolutionStreamingThread. Otherwise like SliceEvolutionThread, but always 3D
+    (compute_3d_polytope_curves).
     """
 
     finished = Signal(list, list, list, dict, dict)
@@ -746,9 +735,8 @@ class ExportTimeSeriesThread(QThread):
     loaded is dropped, the ones already written stay, and a later export into the same
     folder continues from there.
 
-    Each time step comes either from the files on disk (low-memory mode: `volume_sources`,
-    loaded with the series crop + foreground value applied), or from the 4D array in
-    memory (`image_data`, which already has them applied).
+    Each time step is read from the files on disk (`volume_sources`), with the series crop
+    and foreground value applied as it loads.
     """
 
     finished = Signal(list, int, bool)   # (file names written, number skipped, cancelled)
@@ -756,19 +744,16 @@ class ExportTimeSeriesThread(QThread):
     progress = Signal(int, int)          # (done, total), in UNITS_PER_VOLUME per volume
     volume_started = Signal(int, int, str)  # (number from 1, volumes to write, file name)
 
-    def __init__(self, folder: str, file_names: List[str], volume_sources=None, image_data=None,
+    def __init__(self, folder: str, file_names: List[str], volume_sources,
                  crop_box=None, foreground_value=None):
         super().__init__()
         self.folder = folder
         self.file_names = file_names
         self.volume_sources = volume_sources
-        self.image_data = image_data
         self.crop_box = crop_box
         self.foreground_value = foreground_value
 
     def _load_time_step(self, t, progress_callback, should_cancel):
-        if self.image_data is not None:
-            return self.image_data[t]
         return load_volume(self.volume_sources[t], crop_box=self.crop_box,
                            foreground_value=self.foreground_value,
                            progress_callback=progress_callback, should_cancel=should_cancel)
@@ -859,16 +844,16 @@ class ImageViewer(QMainWindow):
 
         self.current_file_path: Optional[str] = None
         self.current_slice_index: int = 0
-        self.current_time_index: int = 0 # which 3D volume (T axis) is showing, 4D data only
-        # Low-memory 4D import only ('4d_time_series_streaming'): one entry per time step,
-        # each a multi-page TIF path or a list of slice paths - see load_volume(). Only the
-        # first volume is in memory; the *StreamingThread classes load the rest one by one.
+        # 4D time series only ('4d_time_series_streaming' - a 3D volume per time step): one
+        # entry per time step, each a multi-page TIF path or a list of slice paths - see
+        # load_volume(). Only one volume (the preview) is ever in memory; the
+        # *StreamingThread classes load the time steps one by one.
         self.current_volume_sources: Optional[list] = None
 
-        # 4D time series only - settings for the series as a whole. In low-memory mode they
-        # can't be applied to the volumes on disk, so they are recorded here and applied to
-        # every volume as it is loaded: by the *StreamingThread calculations, Preview Time
-        # Step and File > Save As > Time Series. The preview shows them applied already.
+        # 4D time series only - settings for the series as a whole. They can't be applied
+        # to the volumes on disk, so they are recorded here and applied to every volume as
+        # it is loaded: by the *StreamingThread calculations, Preview Time Step and
+        # File > Save As > Time Series. The preview shows them applied already.
         # Crop box (Process > Cropping), in the coordinates of the ORIGINAL volumes - each
         # new crop is combined with the earlier ones (see combine_crop_boxes).
         self.series_crop_box: Optional[CropBox] = None
@@ -877,7 +862,7 @@ class ImageViewer(QMainWindow):
         # One name per time step (its subfolder's name, or its file name without ".tif") -
         # File > Save As > Time Series names the exported files after them.
         self.time_step_names: Optional[List[str]] = None
-        # Low-memory mode: which time step the preview shows (Process > Cropping > Preview Time Step).
+        # Which time step the preview shows (Process > Cropping > Preview Time Step).
         self.preview_time_index: int = 0
         # Data type of the time steps as stored on disk (the preview's changes when binarized).
         self.series_source_dtype = None
@@ -922,21 +907,9 @@ class ImageViewer(QMainWindow):
         scroll_area.setWidgetResizable(True)
         self.layout.addWidget(scroll_area)
 
-        # Create slider for the Time axis (4D data only, initially hidden)
-        self.time_slider = QSlider(Qt.Orientation.Horizontal)
-        self.time_slider.setMinimum(0)
-        self.time_slider.setMaximum(0)
-        self.time_slider.setValue(0)
-        self.time_slider.valueChanged.connect(self.on_time_changed)
-        self.time_slider.setVisible(False)
-        self.layout.addWidget(self.time_slider)
-
-        self.time_label = QLabel("Time: 0 / 0")
-        self.time_label.setAlignment(Qt.AlignCenter)
-        self.time_label.setVisible(False)
-        self.layout.addWidget(self.time_label)
-
-        # Create slider for 3D images (initially hidden)
+        # Create slider for 3D images (initially hidden). A 4D time series has no time
+        # slider - only one time step is in memory; Process > Cropping > Preview Time Step
+        # loads another one.
         self.slice_slider = QSlider(Qt.Orientation.Horizontal)
         self.slice_slider.setMinimum(0)
         self.slice_slider.setMaximum(0)
@@ -980,8 +953,7 @@ class ImageViewer(QMainWindow):
         import_timeseries_action = file_menu.addAction("Import &Time Series/4D Dataset (2D or 3D per step)")
         import_timeseries_action.setStatusTip(
             "Import multiple time steps from a folder - each step can be a single 2D slice "
-            "or a full 3D volume; large 3D-volume datasets can use \n low-memory mode to avoid "
-            "loading everything at once")
+            "or a full 3D volume; 3D volumes are loaded one at a time, only when needed")
         import_timeseries_action.triggered.connect(self.open_import_time_series_dialog)
 
         file_menu.addSeparator()
@@ -1024,7 +996,7 @@ class ImageViewer(QMainWindow):
         binarize_action.triggered.connect(self.open_binarize_dialog)
 
         # Cropping submenu: Crop Box (chosen by hand in X/Y and Z - every kind of data), and
-        # Preview Time Step to check a crop on another time step of a low-memory time series.
+        # Preview Time Step to check a crop on another time step of a 4D time series.
         cropping_menu = process_menu.addMenu("&Cropping")
 
         crop_box_action = cropping_menu.addAction("Crop &Box (X, Y and Z)...")
@@ -1038,7 +1010,7 @@ class ImageViewer(QMainWindow):
 
         preview_step_action = cropping_menu.addAction("Preview &Time Step...")
         preview_step_action.setStatusTip(
-            "Low-memory time series: show another time step, with the crop and binarization "
+            "Time series of 3D volumes: show another time step, with the crop and binarization "
             "applied, e.g. to check that the crop still fits the sample there"
         )
         preview_step_action.triggered.connect(self.open_preview_time_step_dialog)
@@ -1224,9 +1196,7 @@ class ImageViewer(QMainWindow):
             return
 
         # Get the current 2D slice
-        if self.current_image_data.ndim == 4:
-            current_2d = self.current_image_data[self.current_time_index, self.current_slice_index, :, :]
-        elif self.current_image_data.ndim == 3:
+        if self.current_image_data.ndim == 3:
             current_2d = self.current_image_data[self.current_slice_index, :, :]
         else:
             current_2d = self.current_image_data
@@ -1267,21 +1237,14 @@ class ImageViewer(QMainWindow):
 
     def on_slice_changed(self, value: int):
         """
-        Handle Z-slice slider change. Works for both a plain 3D volume (Z, Y, X) and a 4D
-        stack (T, Z, Y, X) - shape[-3] is the Z-axis length either way.
+        Handle Z-slice slider change - for a 3D volume (Z, Y, X), a 2D time series (T, Y, X),
+        or the time step shown of a 4D time series.
         """
         self.current_slice_index = value
-        if self.current_image_data is not None and self.current_image_data.ndim in (3, 4):
-            self.slice_label.setText(f"Slice: {value} / {self.current_image_data.shape[-3] - 1}")
+        if self.current_image_data is not None and self.current_image_data.ndim == 3:
+            self.slice_label.setText(f"Slice: {value} / {self.current_image_data.shape[0] - 1}")
             self.display_current_slice()
 
-    def on_time_changed(self, value: int):
-        """Handle Time slider change (4D data only)."""
-
-        self.current_time_index = value
-        if self.current_image_data is not None and self.current_image_data.ndim == 4:
-            self.time_label.setText(f"Time: {value} / {self.current_image_data.shape[0] - 1}")
-            self.display_current_slice()
     def on_cc_color_toggle(self, state):
         """Switch the main view between the raw grayscale slice and connected-components colors."""
 
@@ -1342,6 +1305,18 @@ class ImageViewer(QMainWindow):
             try:
                 image_data = self._load_multipage_tif(file_path)
 
+                # e.g. an ImageJ hyperstack (T, Z, Y, X) - a whole time series in one file
+                # would have to be in memory at once, which the viewer doesn't do.
+                if image_data.ndim > 3:
+                    QMessageBox.warning(
+                        self, "Not Supported",
+                        f"This TIFF has {image_data.ndim} dimensions (shape {image_data.shape}). "
+                        "Only 2D images and 3D volumes can be opened as a single file.\n\n"
+                        "For a time series of 3D volumes, save one TIFF per time step in a folder "
+                        "and use File > Import Time Series."
+                    )
+                    return
+
                 # _finalize_loaded_image checks whether this image needs binarizing.
                 self.current_file_path = file_path
                 self._finalize_loaded_image(image_data, os.path.basename(file_path), data_mode='3d_volume' if image_data.ndim == 3 else '2d')
@@ -1371,8 +1346,8 @@ class ImageViewer(QMainWindow):
         slice_file_names: one file name per slice along axis 0, used as the default names
         by File > Save As > Image Sequence. Folder imports pass the original slice files'
         names. Left as None, a 3D array gets "<source_label without extension>_0000.tif",
-        ... instead (e.g. a volume opened from one multi-page TIFF); 2D and 4D data get
-        None, since they can't be saved as a sequence.
+        ... instead (e.g. a volume opened from one multi-page TIFF); 2D data gets None,
+        since it can't be saved as a sequence.
 
         keep_series_settings=True keeps the 4D time series settings (series crop box,
         foreground value, time step names, previewed time step) - for a crop or another
@@ -1408,7 +1383,6 @@ class ImageViewer(QMainWindow):
         self.current_image_data = image_data
         # print(f"Loaded image shape: {image_data.shape}")
         self.current_slice_index = 0
-        self.current_time_index = 0
         self.data_mode = data_mode
         self.stack_labels = stack_labels
         if not keep_series_settings:
@@ -1439,24 +1413,7 @@ class ImageViewer(QMainWindow):
         self._display_min = float(image_data.min())
         self._display_max = float(image_data.max())
 
-        if image_data.ndim == 4: 
-            n_time, n_slices = image_data.shape[0], image_data.shape[1]
-
-            self.time_slider.setMaximum(n_time - 1)
-            self.time_slider.setValue(0)
-            self.time_slider.setVisible(True)
-            self.time_label.setText(f"Time: 0 / {n_time - 1}")
-            self.time_label.setVisible(True)
-
-            self.slice_slider.setMaximum(n_slices - 1)
-            self.slice_slider.setValue(0)
-            self.slice_slider.setVisible(True)
-            self.slice_label.setText(f"Slice: 0 / {n_slices - 1}")
-            self.slice_label.setVisible(True)
-
-            dims = f"{image_data.shape[3]} x {image_data.shape[2]} x {n_slices} x {n_time} (X x Y x Z x T)"
-
-        elif image_data.ndim == 3:
+        if image_data.ndim == 3:
             num_slices = image_data.shape[0]
             self.slice_slider.setMaximum(num_slices - 1)
             self.slice_slider.setValue(0)
@@ -1552,19 +1509,6 @@ class ImageViewer(QMainWindow):
             progress.close()
         return volumes
 
-    def _stack_volumes(self, volumes):
-        """Check that every time step is a 3D (Z, Y, X) volume of the same shape, and stack
-        them into a single 4D (T, Z, Y, X) array."""
-        not_3d = [v.shape for v in volumes if v.ndim != 3]
-        if not_3d:
-            raise ValueError(f"Expected every time step to be a 3D volume, but found a single-page file: shape {not_3d[0]}")
-
-        shapes = {v.shape for v in volumes}
-        if len(shapes) > 1:
-            raise ValueError(f"Not all volumes have the same shape - found: {shapes}")
-
-        return np.stack(volumes, axis=0) 
-
     def open_import_volume_dialog(self):
 
         """Import a 3D volume assembled from a folder of 2D Z-slice files."""
@@ -1608,15 +1552,21 @@ class ImageViewer(QMainWindow):
     def open_import_time_series_dialog(self):
 
         """Import a time series of images from a folder: 2D slices, full 3D volumes (one
-        multi-page TIF each), or 3D volumes stored as subfolders of 2D slices."""
+        multi-page TIF each), or 3D volumes stored as subfolders of 2D slices.
+
+        A time series of 2D slices is loaded as one (T, Y, X) stack. A time series of 3D
+        volumes is never loaded as a whole: only the sources are kept (used by the
+        *StreamingThread calculations, Preview Time Step and Save As > Time Series, which
+        load one volume at a time), and the FIRST volume is loaded as a preview - so a
+        100-volume dataset that can't fit in RAM as one array still opens."""
 
         dialog = ImportSequenceDialog(ask_file_type= True, parent = self)
 
         if dialog.exec() != QDialog.Accepted:
             return
 
-        # Only streaming mode keeps the sources; None for every other import, so a PREVIOUS
-        # streaming import's sources never leak into a differently-loaded dataset.
+        # Only a time series of 3D volumes keeps the sources; None for every other import,
+        # so a PREVIOUS import's sources never leak into a differently-loaded dataset.
         streaming_sources = None
         slice_file_names = None  # only set for 2D time steps, the one case that is a 3D (T, Y, X) stack
         try:
@@ -1624,19 +1574,20 @@ class ImageViewer(QMainWindow):
                 # One "source" per time step: a multi-page TIF path, or the list of one
                 # subfolder's slice paths - load_volume() reads either kind.
                 volume_sources = dialog.get_volume_sources()
+                streaming_sources = volume_sources
+                loaded = self._load_volumes_with_progress(volume_sources[:1])
+                image_data = None if loaded is None else loaded[0]
+                data_mode = '4d_time_series_streaming'
 
-                if dialog.get_low_memory_mode():
-                    # Streaming mode: don't load every volume - remember the sources (used by
-                    # the *StreamingThread classes later) and preview only the FIRST volume,
-                    # so a 100-volume dataset that can't fit in RAM as one array still opens.
-                    streaming_sources = volume_sources
-                    loaded = self._load_volumes_with_progress(volume_sources[:1])
-                    image_data = None if loaded is None else loaded[0]
-                    data_mode = '4d_time_series_streaming'
-                else:
-                    loaded = self._load_volumes_with_progress(volume_sources)
-                    image_data = None if loaded is None else self._stack_volumes(loaded)
-                    data_mode = '4d_time_series'
+                # A single-page file (or a subfolder with one slice) is a 2D image - the
+                # other time steps are only read later, so check the first one now.
+                if image_data is not None and (image_data.ndim != 3 or image_data.shape[0] < 2):
+                    first_name = os.path.basename(os.path.normpath(dialog.get_sorted_file_paths()[0]))
+                    raise ValueError(
+                        f"Expected every time step to be a 3D volume, but the first one "
+                        f"({first_name}) is a single 2D image (shape {image_data.shape}).\n\n"
+                        "For a time series of 2D images, choose 'a single 2D slice'."
+                    )
             else:
                 # One 2D image per time step: all files together are one "source" for
                 # load_volume, read into one (T, Y, X) stack.
@@ -1692,9 +1643,9 @@ class ImageViewer(QMainWindow):
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return False
 
-        # 4D data is a stack of volumes - one TIFF per slice doesn't map onto it, and in
-        # low-memory mode only the first volume is even in memory.
-        if self.data_mode in ('4d_time_series', '4d_time_series_streaming'):
+        # 4D data is a stack of volumes - one TIFF per slice doesn't map onto it, and only
+        # the time step shown is even in memory.
+        if self.data_mode == '4d_time_series_streaming':
             QMessageBox.information(
                 self, "Save Not Available",
                 "This is a 4D time series (a 3D volume per time step) - use File > Save As > "
@@ -1848,7 +1799,7 @@ class ImageViewer(QMainWindow):
         made; exporting into the same folder again (with the same settings) continues an
         interrupted export, skipping the time steps whose files are already there.
         """
-        if self.data_mode not in ('4d_time_series', '4d_time_series_streaming'):
+        if self.data_mode != '4d_time_series_streaming':
             QMessageBox.information(
                 self, "Not a 4D Time Series",
                 "Save As > Time Series is for time series with a 3D volume per time step "
@@ -1860,8 +1811,7 @@ class ImageViewer(QMainWindow):
             QMessageBox.information(self, "Export in Progress", "An export is already running - please wait for it to finish.")
             return
 
-        streaming = self.data_mode == '4d_time_series_streaming'
-        n_steps = len(self.current_volume_sources) if streaming else self.current_image_data.shape[0]
+        n_steps = len(self.current_volume_sources)
         if self.time_step_names is None or len(self.time_step_names) != n_steps:
             QMessageBox.warning(self, "Can't Export", "The names of the time steps are unknown - please import the time series again.")
             return
@@ -1893,10 +1843,10 @@ class ImageViewer(QMainWindow):
         # (Process > Binarize), otherwise with all the original labels.
         binarized = fg is not None
         # Every exported volume has the preview's shape (it has the crop applied already).
-        shape = self.current_image_data.shape if streaming else self.current_image_data.shape[1:]
+        shape = self.current_image_data.shape
         if binarized:
             export_dtype = np.uint8  # binarize() gives 0/1 uint8
-        elif streaming and self.series_source_dtype is not None:
+        elif self.series_source_dtype is not None:
             export_dtype = self.series_source_dtype  # as stored on disk
         else:
             export_dtype = self.current_image_data.dtype
@@ -1990,12 +1940,7 @@ class ImageViewer(QMainWindow):
         remember_save_dir(os.path.join(folder, file_names[0]))  # the next Save dialog opens here
 
         self.export_thread = ExportTimeSeriesThread(
-            folder, file_names,
-            volume_sources=self.current_volume_sources if streaming else None,
-            # in memory the crop and binarization are applied to the data already
-            image_data=None if streaming else self.current_image_data,
-            crop_box=box if streaming else None,
-            foreground_value=fg if streaming else None,
+            folder, file_names, self.current_volume_sources, crop_box=box, foreground_value=fg,
         )
 
         # Non-modal: the viewer stays usable during an export that can take hours.
@@ -2113,8 +2058,7 @@ class ImageViewer(QMainWindow):
         # A 4D time series is binarized as a whole, and the foreground value is recorded for
         # it (series_foreground_value). Binarizing it a second time would have to be combined
         # with the first, which isn't supported.
-        if (self.data_mode in ('4d_time_series', '4d_time_series_streaming')
-                and self.series_foreground_value is not None):
+        if self.data_mode == '4d_time_series_streaming' and self.series_foreground_value is not None:
             QMessageBox.information(
                 self, "Already Binarized",
                 f"This time series is already binarized (foreground = {self.series_foreground_value}).\n\n"
@@ -2140,10 +2084,10 @@ class ImageViewer(QMainWindow):
         # Replace the current image with its binarized version: chosen value -> 1, everything else -> 0
         self.current_image_data = binarize(self.current_image_data, foreground_value)
 
-        # A 4D time series records the value for the whole series. In low-memory mode only
-        # the preview is in memory, so every other time step is binarized the same way as it
-        # is loaded (streaming calculations, Preview Time Step, Save As > Time Series).
-        if self.data_mode in ('4d_time_series', '4d_time_series_streaming'):
+        # A 4D time series records the value for the whole series. Only the preview is in
+        # memory, so every other time step is binarized the same way as it is loaded
+        # (streaming calculations, Preview Time Step, Save As > Time Series).
+        if self.data_mode == '4d_time_series_streaming':
             self.series_foreground_value = foreground_value
             self._set_title(self._series_source_label())
 
@@ -2166,37 +2110,23 @@ class ImageViewer(QMainWindow):
                         "when it is loaded for a calculation.")
         QMessageBox.information(self, "Binarization Complete", message)
 
-    def _crop_volume(self) -> np.ndarray:
-        """
-        The 2D image or 3D volume Crop Box is chosen on: the current image - or, for a 4D
-        time series in memory, the time step shown. (The box chosen on it is then cut from
-        every time step, see _apply_crop.) A 2D time series, whose first axis is time
-        rather than Z, is handled separately - see _crop_dims and _apply_crop.
-        """
-        if self.data_mode == '4d_time_series':
-            return self.current_image_data[self.current_time_index]
-        return self.current_image_data
-
     def _apply_crop(self, box: CropBox, description: str):
         """
         Replace the current image with the contents of `box` and refresh the whole view.
 
         `box` is in the coordinates of the image as currently shown. For a time series the
         same box is cut from every time step: for 2D time steps only in X/Y (the first axis
-        is time); for a 4D series from the array in memory, or - in low-memory mode - from
-        the preview, with the box recorded (series_crop_box, in the coordinates of the
-        original volumes) so every other time step is cropped the same way as it is loaded.
+        is time); for a 4D series from the preview, with the box recorded (series_crop_box,
+        in the coordinates of the original volumes) so every other time step is cropped the
+        same way as it is loaded.
 
         description: what kind of crop this is, e.g. "box crop" - shown in the title and
             the status bar.
         """
-        is_series = self.data_mode in ('4d_time_series', '4d_time_series_streaming')
+        is_series = self.data_mode == '4d_time_series_streaming'
 
-        if self.data_mode == '4d_time_series':
-            # every time step at once; .copy() for the same reason as in crop_image()
-            cropped = self.current_image_data[(slice(None),) + box.slices(3)].copy()
-        elif self.data_mode == 'time_series':
-            # every 2D time step at once, in X/Y only
+        if self.data_mode == 'time_series':
+            # every 2D time step at once, in X/Y only; .copy() for the same reason as in crop_image()
             cropped = self.current_image_data[(slice(None),) + box.slices(2)].copy()
         else:
             cropped = crop_image(self.current_image_data, box)
@@ -2244,10 +2174,9 @@ class ImageViewer(QMainWindow):
         """
         if self.data_mode == 'time_series':
             return (None,) + self.current_image_data.shape[1:]
-        volume = self._crop_volume()
-        if volume.ndim == 2:
-            return (None,) + volume.shape
-        return volume.shape
+        if self.current_image_data.ndim == 2:
+            return (None,) + self.current_image_data.shape
+        return self.current_image_data.shape  # a 3D volume, or the time step shown of a 4D series
 
     def open_crop_box_dialog(self):
         """
@@ -2339,16 +2268,17 @@ class ImageViewer(QMainWindow):
 
     def open_preview_time_step_dialog(self):
         """
-        Process > Cropping > Preview Time Step...: low-memory mode only. Load another time
-        step as the preview, with the series crop and foreground value applied - e.g. to
+        Process > Cropping > Preview Time Step...: time series of 3D volumes only (only one
+        time step is in memory). Load another time step as the preview, with the series crop and foreground value applied - e.g. to
         check that a crop chosen on the first time step still lies inside the sample at the
         last one. Calculations and the export are not affected by which step is shown.
         """
         if self.data_mode != '4d_time_series_streaming':
             QMessageBox.information(
                 self, "Preview Time Step",
-                "This is for time series imported in low-memory mode, where only one time step "
-                "is in memory.\n\nOtherwise every time step is loaded already - use the Time slider."
+                "This is for time series of 3D volumes (File > Import Time Series), where only "
+                "one time step is in memory.\n\nFor other images, every slice or time step is "
+                "loaded already - use the slider."
             )
             return
 
@@ -2393,11 +2323,11 @@ class ImageViewer(QMainWindow):
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
         
-        if self.current_image_data.ndim not in (2, 3, 4):
-            QMessageBox.warning(self, "Invalid Image", "Image must be 2D, 3D, or 4D.")
+        if self.current_image_data.ndim not in (2, 3):
+            QMessageBox.warning(self, "Invalid Image", "Image must be 2D or 3D.")
             return
         
-        if self.data_mode in ('time_series', '4d_time_series', '4d_time_series_streaming'):
+        if self.data_mode in ('time_series', '4d_time_series_streaming'):
             self.open_slice_evolution_dialog()
             return
         
@@ -2451,11 +2381,11 @@ class ImageViewer(QMainWindow):
         if self.current_image_data is None:
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
-        if self.current_image_data.ndim not in (2, 3, 4):
-            QMessageBox.warning(self, "Invalid Image", "Image must be 2D, 3D, or 4D.")
+        if self.current_image_data.ndim not in (2, 3):
+            QMessageBox.warning(self, "Invalid Image", "Image must be 2D or 3D.")
             return
 
-        if self.data_mode in ('time_series', '4d_time_series', '4d_time_series_streaming'):
+        if self.data_mode in ('time_series', '4d_time_series_streaming'):
 
             self.open_minkowski_evolution_dialog()
             return
@@ -2484,10 +2414,9 @@ class ImageViewer(QMainWindow):
     def open_connected_components_dialog(self):
         """Open the connected-components settings dialog and run labeling on the current image."""
 
-        if self.data_mode in ('4d_time_series', '4d_time_series_streaming'):
-            # Streaming mode only holds the FIRST volume as a preview (ndim 3),
-            # so without this it'd be labelled as if that one time step were
-            # the whole dataset.
+        if self.data_mode == '4d_time_series_streaming':
+            # Only one time step is in memory, as a preview (ndim 3), so without
+            # this it'd be labelled as if that one time step were the whole dataset.
             QMessageBox.warning(
                 self, "Not Available",
                 "Connected components isn't available for 3D time series (4D data) "
@@ -2584,7 +2513,7 @@ class ImageViewer(QMainWindow):
         # Components first" would just send someone into a dead end.
         # Same mode tuple Minkowski uses to route to its evolution dialog.
 
-        if self.data_mode in ('time_series', '4d_time_series', '4d_time_series_streaming'):
+        if self.data_mode in ('time_series', '4d_time_series_streaming'):
             QMessageBox.information(
                 self, "Measurements Not Available",
                 "Measurements are currently available for single 2D images and 3D"
@@ -2838,23 +2767,21 @@ class ImageViewer(QMainWindow):
         if self.current_image_data is None:
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
-        if self.current_image_data.ndim not in (3, 4):
-            QMessageBox.warning(self, "Invalid Image", "This requires a 3D volume or an imported volume time series.")
+        if self.current_image_data.ndim != 3:
+            QMessageBox.warning(self, "Invalid Image", "This requires a 3D volume or an imported time series.")
             return
         
         # Just controls wording in the dialog/plot titles - "Slice" for a real 3D volume,
         # "Time step" for an imported time series (2D or 3D-per-step). The underlying calculation is identical either way.
 
-        is_time_series = self.data_mode in ('time_series', '4d_time_series', '4d_time_series_streaming')
+        is_time_series = self.data_mode in ('time_series', '4d_time_series_streaming')
         axis_label = "time step" if is_time_series else "slice"
 
+        # A 4D time series: each time step is a 3D volume, loaded one at a time from
+        # current_volume_sources. Otherwise each "slice" is a 2D image of the 3D array.
         streaming = self.data_mode == '4d_time_series_streaming'
-        if streaming:
-            n_slices = len(self.current_volume_sources)
-            is_3d = True  # streaming mode only exists for "many 3D volumes"
-        else:
-            n_slices = self.current_image_data.shape[0]
-            is_3d = self.current_image_data.ndim == 4  # Each time step is itself a 3D volume
+        n_slices = len(self.current_volume_sources) if streaming else self.current_image_data.shape[0]
+        is_3d = streaming
 
 
         dialog = SliceEvolutionSettingsDialog(n_slices, axis_label=axis_label, stack_labels=self.stack_labels, is_3d = is_3d, parent=self)
@@ -2942,7 +2869,7 @@ class ImageViewer(QMainWindow):
         # Chord Length evolution across a stack isn't built yet - for now, just refuse
         # rather than silently doing the wrong thing on a stack. This gets swapped for a
         # redirect to open_chord_length_evolution_dialog() once that piece exists.
-        if self.data_mode in ('time_series', '4d_time_series', '4d_time_series_streaming'):
+        if self.data_mode in ('time_series', '4d_time_series_streaming'):
             self.open_chord_length_evolution_dialog()
             return
         
@@ -2996,13 +2923,13 @@ class ImageViewer(QMainWindow):
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
 
-        if self.current_image_data.ndim not in (3, 4):
+        if self.current_image_data.ndim != 3:
             QMessageBox.warning(self, "Invalid Image",
-                                 "This requires a 3D volume or an imported volume time series.")
+                                 "This requires a 3D volume or an imported time series.")
             return
 
         axis_label = ("time step" if self.data_mode in
-                      ('time_series', '4d_time_series', '4d_time_series_streaming') else "slice")
+                      ('time_series', '4d_time_series_streaming') else "slice")
 
         streaming = self.data_mode == '4d_time_series_streaming'
         n_slices = len(self.current_volume_sources) if streaming else self.current_image_data.shape[0]
@@ -3083,21 +3010,18 @@ class ImageViewer(QMainWindow):
             QMessageBox.warning(self, "No Image", "Please open an image first.")
             return
 
-        streaming = self.data_mode == '4d_time_series_streaming' 
-
-        if not streaming and self.current_image_data.ndim not in (3, 4):
+        if self.current_image_data.ndim != 3:
             QMessageBox.warning(self, "Invalid Image",
-                                "This requires a 3D volume or an imported volume time series.")
+                                "This requires a 3D volume or an imported time series.")
             return
 
         axis_label = ("time step" if self.data_mode in 
-                      ('time_series', '4d_time_series', '4d_time_series_streaming') else "slice")
-        if streaming:
-            n_slices = len(self.current_volume_sources)
-            is_3d = True # streaming mode only exists for "many 3D volumes"
-        else:
-            n_slices = self.current_image_data.shape[0]
-            is_3d = self.current_image_data.ndim == 4  # each entry is a 3D volume, not a 2D slice
+                      ('time_series', '4d_time_series_streaming') else "slice")
+        # A 4D time series: 3D Minkowski functionals of each time step's volume, loaded one
+        # at a time. Otherwise 2D functionals of each "slice" of the 3D array.
+        streaming = self.data_mode == '4d_time_series_streaming'
+        n_slices = len(self.current_volume_sources) if streaming else self.current_image_data.shape[0]
+        is_3d = streaming
 
         dialog = MinkowskiEvolutionSettingsDialog(n_slices, axis_label=axis_label, is_3d=is_3d, parent=self)
         if dialog.exec() != QDialog.Accepted:
@@ -3134,7 +3058,6 @@ class ImageViewer(QMainWindow):
             self.current_image_data,
             dialog.get_step(),
             dialog.get_resolution(),
-            is_3d,
             stack_labels=self.stack_labels,
             reverse=dialog.get_reverse_direction(),
 
@@ -3282,8 +3205,7 @@ class ImageViewer(QMainWindow):
 
     def on_evolution_progress(self, current: int, total: int):
         """Shared progress handler for every evolution-style calculation (Minkowski, SMD,
-        chord length - streaming or not), for the slice-by-slice center-crop search, and
-        for File > Save As (pages / files written).
+        chord length - streaming or not), and for File > Save As (pages / files written).
         Each thread's `progress` signal connects here;
         self._evolution_description (set right before that thread starts) says which
         calculation is actually running."""

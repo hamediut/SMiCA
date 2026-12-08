@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFileDialog,
     QComboBox, QTableWidget, QTableWidgetItem, QMessageBox, QRadioButton, QGroupBox,
-    QSpinBox, QCheckBox, QWidget, QProgressDialog, QApplication
+    QSpinBox, QWidget, QProgressDialog, QApplication
 )
 
 from .save_dialog_helper import suggested_open_dir, remember_open_dir
@@ -51,8 +51,7 @@ class ImportSequenceDialog(QDialog):
         self.sorted_file_paths = None  # list of full paths (files, or subfolders in subfolder mode), in final sort order
         self.sorted_values = None      # the actual numbers extracted from each name, same order as sorted_file_paths
         self.is_3d_volumes = False     # only meaningful if ask_file_type=True: each item is a 3D volume (file or subfolder)
-        self.low_memory_mode = False   # only meaningful if is_3d_volumes is True
-        self.volume_sources = None     # only set if is_3d_volumes is True - see get_volume_sources()
+        self.volume_sources = None    # only set if is_3d_volumes is True - see get_volume_sources()
 
         self._item_names = []          # names only (no path) of the listed files or subfolders
         # Subfolder mode only: subfolder name -> names of the slice files in it. Listed ONCE
@@ -111,19 +110,17 @@ class ImportSequenceDialog(QDialog):
             for radio in (self.radio_2d, self.radio_3d, self.radio_folders):
                 radio.toggled.connect(self._on_item_type_changed)
 
-            self.low_memory_checkbox = QCheckBox(
-                "Low-memory mode: don't preload all volumes (recommended for many/large volumes)"
+            # A time series of 3D volumes is never loaded into memory as a whole - only the
+            # first time step, as a preview (see ImageViewer.open_import_time_series_dialog).
+            self.volumes_note = QLabel(
+                "Only the first time step is loaded now, as a preview. Calculations and "
+                "File > Save As > Time Series load the time steps one at a time, so datasets "
+                "larger than the memory can be used. Process > Cropping > Preview Time Step "
+                "shows any other time step."
             )
-
-            self.low_memory_checkbox.setToolTip(
-                "Only the first volume gets loaded now, for a quick preview. Calculations "
-                "(e.g. Minkowski Functionals) still run on every volume - one at a time, "
-                "loading and discarding each in turn instead of holding them all in memory."
-            )
-
-            self.low_memory_checkbox.setVisible(False)  # only relevant for 3D volumes
-            layout.addWidget(self.low_memory_checkbox)
-
+            self.volumes_note.setWordWrap(True)
+            self.volumes_note.setVisible(False)  # only for 3D volumes
+            layout.addWidget(self.volumes_note)
 
 
         number_row = QHBoxLayout()
@@ -209,8 +206,8 @@ class ImportSequenceDialog(QDialog):
             return  # the radio being switched OFF fires too - react once, to the one switched ON
 
         folders = self._wants_subfolders()
-        # The low-memory option only makes sense for 3D volumes, not 2D slices.
-        self.low_memory_checkbox.setVisible(not self.radio_2d.isChecked())
+        # The note on how 3D time steps are loaded doesn't apply to 2D slices.
+        self.volumes_note.setVisible(not self.radio_2d.isChecked())
         self.slice_sort_row.setVisible(folders)
         self.sort_label.setText("Sort subfolders by:" if folders else "Sort by:")
 
@@ -422,7 +419,7 @@ class ImportSequenceDialog(QDialog):
             self.preview_table.item(row, 0).setCheckState(state)
 
 
-    def _collect_slice_paths(self, subfolder_paths, low_memory: bool):
+    def _collect_slice_paths(self, subfolder_paths):
         """
         Subfolder mode: sort the slice files of every chosen subfolder. Uses the file names
         listed when the folder was scanned (self._slice_names), so OK lists nothing again.
@@ -451,23 +448,17 @@ class ImportSequenceDialog(QDialog):
             slice_paths_per_volume.append([os.path.join(folder, name) for name, _ in rows])
 
         # Every subfolder becomes one 3D volume, so different slice counts mean volumes of
-        # different depths - checked now, before possibly many GB are read.
+        # different depths - pointed out now, before anything is read. The time steps are
+        # loaded one at a time, so they can still be imported, if the user agrees.
         counts = [len(paths) for paths in slice_paths_per_volume]
         if min(counts) != max(counts):
-            counts_text = (f"The selected subfolders don't all contain the same number of slices "
-                           f"({min(counts)} to {max(counts)} - see the 'Slices' column).")
-            if not low_memory:
-                QMessageBox.warning(
-                    self, "Different Slice Counts",
-                    counts_text + "\n\nVolumes of different depths can't be combined into one "
-                    "dataset. Untick the subfolders that differ, or use low-memory mode."
-                )
-                return None
             reply = QMessageBox.question(
                 self, "Different Slice Counts",
-                counts_text + "\n\nIn low-memory mode they can still be imported, but the "
-                "volumes will have different depths, so the results compare volumes of "
-                "different sizes. Import anyway?",
+                f"The selected subfolders don't all contain the same number of slices "
+                f"({min(counts)} to {max(counts)} - see the 'Slices' column).\n\n"
+                "They can still be imported, but the volumes will have different depths, so "
+                "the results compare volumes of different sizes. Import anyway?\n\n"
+                "(No = back to the list, e.g. to untick the subfolders that differ.)",
                 QMessageBox.Yes | QMessageBox.No,
             )
             if reply != QMessageBox.Yes:
@@ -489,18 +480,16 @@ class ImportSequenceDialog(QDialog):
 
         if self.ask_file_type:
             is_3d_volumes = not self.radio_2d.isChecked()
-            low_memory = is_3d_volumes and self.low_memory_checkbox.isChecked()
 
             volume_sources = None
             if self._listing_subfolders:
-                volume_sources = self._collect_slice_paths(sorted_paths, low_memory)
+                volume_sources = self._collect_slice_paths(sorted_paths)
                 if volume_sources is None:
                     return  # problem already shown - keep the dialog open
             elif is_3d_volumes:
                 volume_sources = sorted_paths  # one multi-page TIFF per time step
 
             self.is_3d_volumes = is_3d_volumes
-            self.low_memory_mode = low_memory
             self.volume_sources = volume_sources
 
         self.sorted_file_paths = sorted_paths
@@ -520,10 +509,6 @@ class ImportSequenceDialog(QDialog):
         """Only meaningful when ask_file_type=True: True if each item is a 3D volume (a
         multi-page TIFF or a subfolder of slices), False if each is a 2D slice."""
         return self.is_3d_volumes
-
-    def get_low_memory_mode(self):
-        """Only meaningful when ask_file_type=True and get_is_3d_volumes() is True."""
-        return self.low_memory_mode
 
     def get_volume_sources(self):
         """
