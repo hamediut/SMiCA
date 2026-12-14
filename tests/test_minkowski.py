@@ -82,6 +82,111 @@ def test_3d_in_chunks_gives_the_whole_volume_result(monkeypatch):
         assert chunked[key] == pytest.approx(value, rel=1e-12), key
 
 
+# ---- 3D mean curvature: convex and concave structures ----
+#
+# mean_curv is M, the integral of the mean curvature (k1 + k2) / 2 over the
+# surface. Exact values: ball 4 pi r, torus 2 pi^2 R (for any tube radius),
+# cylinder through the image pi L; the concave version of each (a cavity of that
+# shape in a solid) has -M. QuantImPy's own mean curvature gave a huge positive
+# number for every concave case (an unsigned integer wrapped around).
+
+N = 72  # test volumes are N x N x N
+
+
+def _grid():
+    return np.ogrid[:N, :N, :N]
+
+
+def _ball(r, center=(35.7, 35.6, 36.3)):  # off the voxel grid, as in real images
+    z, y, x = _grid()
+    return (z - center[0]) ** 2 + (y - center[1]) ** 2 + (x - center[2]) ** 2 <= r * r
+
+
+def _mean_curv(image, res=1.0):
+    return minkowski_3d(image.astype(np.uint8), res=res)['mean_curv']
+
+
+def test_curvature_direction_weights_are_the_spherical_voronoi_areas():
+    """Each of the 13 directions stands for the share of the unit sphere closest to it."""
+    from scipy.spatial import SphericalVoronoi
+    import itertools
+    directions = np.array([d for d in itertools.product([-1, 0, 1], repeat=3) if any(d)], float)
+    share = SphericalVoronoi(directions / np.linalg.norm(directions, axis=1)[:, None]
+                             ).calculate_areas() / (4 * np.pi)
+    kind = np.abs(directions).sum(axis=1)  # 1: axis, 2: face diagonal, 3: space diagonal
+    for k, gamma in [(1, minkowski._GAMMA_AXIS), (2, minkowski._GAMMA_FACE_DIAGONAL),
+                     (3, minkowski._GAMMA_SPACE_DIAGONAL)]:
+        np.testing.assert_allclose(share[kind == k], gamma, atol=1e-11)
+
+
+@pytest.mark.parametrize("r", [8, 15, 25])
+def test_ball_and_spherical_cavity(r):
+    ball = _ball(r)
+    assert _mean_curv(ball) == pytest.approx(4 * np.pi * r, rel=0.02)
+    # the cavity: the same surface seen from the other side
+    assert _mean_curv(~ball) == pytest.approx(-_mean_curv(ball), rel=1e-12)
+
+
+def test_grains_and_the_pore_space_around_them():
+    """Five separate grains (convex) and the pore space around them (concave)."""
+    centers = [(18.2, 18.6, 18.3), (18.4, 52.7, 35.1), (52.9, 18.1, 52.6),
+               (52.3, 53.4, 18.8), (35.5, 35.2, 53.7)]
+    grains = np.zeros((N, N, N), bool)
+    for center in centers:
+        grains |= _ball(10, center)
+    expected = len(centers) * 4 * np.pi * 10
+    assert _mean_curv(grains) == pytest.approx(expected, rel=0.02)
+    assert _mean_curv(~grains) == pytest.approx(-expected, rel=0.02)
+
+
+def test_torus_and_toroidal_cavity():
+    """A torus is convex outside and saddle-shaped (negative curvature) inside its hole;
+    M = 2 pi^2 R adds up both."""
+    z, y, x = _grid()
+    torus = (np.hypot(y - 36.0, x - 36.0) - 20) ** 2 + (z - 36.0) ** 2 <= 7 ** 2
+    assert _mean_curv(torus) == pytest.approx(2 * np.pi ** 2 * 20, rel=0.03)
+    assert _mean_curv(~torus) == pytest.approx(-_mean_curv(torus), rel=1e-12)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_cylinder_and_tunnel_through_the_image(axis):
+    """A cylinder lined up with an image axis has M = pi L for any radius. The 13
+    directions see it as pi L x 2 * sum(gamma * |cos(angle to the axis)|) over the 26
+    directions (exact: 2 * average |cos| = 1): 0.927 pi L. Checking that factor checks
+    the weights and all 13 plane directions."""
+    coordinates = [c.astype(float) for c in _grid()]
+    across = [c for i, c in enumerate(coordinates) if i != axis]
+    cylinder = (across[0] - 35.6) ** 2 + (across[1] - 36.3) ** 2 <= 12 ** 2
+    cylinder = np.broadcast_to(cylinder, (N, N, N))
+
+    factor = 2 * (2 * minkowski._GAMMA_AXIS + 8 * minkowski._GAMMA_FACE_DIAGONAL / np.sqrt(2)
+                  + 8 * minkowski._GAMMA_SPACE_DIAGONAL / np.sqrt(3))
+    length = N - 1  # the image border is not surface: only the cells inside count
+    assert factor == pytest.approx(0.9267, abs=1e-4)
+    assert _mean_curv(cylinder) == pytest.approx(factor * np.pi * length, rel=1e-3)
+    assert _mean_curv(~cylinder) == pytest.approx(-_mean_curv(cylinder), rel=1e-12)
+
+
+def test_foreground_and_background_are_exactly_opposite():
+    """Also when the image border cuts the structure (a random porous medium)."""
+    from scipy.ndimage import gaussian_filter
+    noise = gaussian_filter(np.random.default_rng(5).standard_normal((50, 40, 45)), 2)
+    pores = noise > np.quantile(noise, 0.6)
+    assert _mean_curv(pores) == pytest.approx(-_mean_curv(~pores), rel=1e-12)
+
+
+def test_same_as_quantimpy_for_convex_shapes_inside_the_image():
+    """QuantImPy was right for these; the new code must give exactly the same."""
+    from quantimpy import minkowski as mk
+    grains = _ball(20) | _ball(9, (10.4, 60.2, 12.7))
+    quantimpy_value = mk.functionals(grains, (0.8, 0.8, 0.8))[2] * 2 * np.pi ** 2
+    assert _mean_curv(grains, res=0.8) == pytest.approx(quantimpy_value, rel=1e-9)
+
+
+def test_mean_curvature_scales_with_voxel_size():
+    assert _mean_curv(_ball(15), res=0.5) == pytest.approx(0.5 * _mean_curv(_ball(15)), rel=1e-12)
+
+
 # ---- labels ----
 
 @pytest.mark.parametrize("is_3d, label", [(False, "Area fraction (phase fraction)"),
