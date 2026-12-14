@@ -302,7 +302,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Version History
 
-- **Unreleased**
+- **v0.4.1** (2026-12) - Minkowski functionals: no crash on large 3D volumes, correct mean curvature for concave structures
   - Fix: 3D Minkowski functionals no longer crash the program on volumes of more than 2^31 voxels (e.g. a 4D time step of 2980 x 855 x 855); they are computed in Z-chunks, with the same result and less memory
   - Fix: 3D mean curvature is now right for concave structures (cavities, pore space). QuantImPy returned a huge positive number whenever a count that should be negative wrapped around in an unsigned integer; the app now computes the mean curvature itself with signed counts. Convex structures inside the image give the same values as before; for structures cut by the image border the values change very slightly (0.004% on a 2980 x 855 x 855 sandstone volume)
 - **v0.4.0** (2026-12) - Large 4D datasets, manual cropping, compressed saving, chord length in physical units

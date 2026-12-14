@@ -5,7 +5,7 @@ A professional GUI application for analyzing microstructure images using
 correlation functions and statistical analysis methods.
 """
 
-__version__ = '0.4.0'  # also in setup.py and installer/SMiCA.iss - change all three
+__version__ = '0.4.1'  # also in setup.py and installer/SMiCA.iss - change all three
 __author__ = 'Hamed Amiri'
 __email__ = 'amiiri.hamed@gmail.com'
 
