@@ -11,8 +11,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # must be set before the 
 import numpy as np
 import pytest
 from PySide6.QtWidgets import QApplication
-from skimage.morphology import disk
+from skimage.morphology import ball, disk
 
+from src.micro_gui.analysis import minkowski
 from src.micro_gui.analysis.minkowski import minkowski_2d, minkowski_3d
 from src.micro_gui.gui import minkowski_evolution_plot_window
 from src.micro_gui.gui.minkowski_evolution_plot_window import MinkowskiEvolutionPlotWindow
@@ -63,6 +64,22 @@ def test_perimeter_and_euler_still_come_from_quantimpy():
     assert result['euler'] == pytest.approx(1.0)
     image[50:80, 50:80] = 0   # a hole: one object minus one hole
     assert minkowski_2d(image)['euler'] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_3d_in_chunks_gives_the_whole_volume_result(monkeypatch):
+    """QuantImPy crashes above 2**31 voxels, so minkowski_3d passes it Z-chunks that
+    share one slice. Forcing 16-slice chunks on a small volume (5 chunks) must give
+    the same result as a single QuantImPy call on the whole volume."""
+    rng = np.random.default_rng(4)
+    volume = np.zeros((70, 40, 40), np.uint8)
+    for z, y, x in rng.integers(6, [64, 34, 34], size=(12, 3)):  # 12 overlapping balls
+        volume[z - 5:z + 6, y - 5:y + 6, x - 5:x + 6] |= ball(5)
+    whole = minkowski_3d(volume, res=0.5)  # 64,000 voxels: one chunk
+
+    monkeypatch.setattr(minkowski, "_MAX_CHUNK_VOXELS", 16 * 40 * 40)
+    chunked = minkowski_3d(volume, res=0.5)
+    for key, value in whole.items():
+        assert chunked[key] == pytest.approx(value, rel=1e-12), key
 
 
 # ---- labels ----

@@ -22,6 +22,39 @@ _SURFACE_NORM_3D = 8.0
 _CURVATURE_NORM_3D = 2 * np.pi ** 2
 _EULER_NORM_3D = 4 * np.pi / 3
 
+# QuantImPy's C code uses 32-bit integers for voxel positions. A volume with more
+# than 2**31 - 1 voxels (e.g. 2980 x 855 x 855) makes it read outside the array,
+# and the whole program crashes without any Python error. It also needs ~5 bytes
+# of memory per voxel. So a 3D volume is passed to it in Z-chunks of at most this
+# many voxels (see _functionals_3d_chunked).
+_MAX_CHUNK_VOXELS = 2 ** 28  # ~268 million voxels
+
+
+def _functionals_3d_chunked(image: np.ndarray, res: float) -> np.ndarray:
+    """QuantImPy's raw 3D (surface, curvature, euler) of `image`, computed in
+    chunks along Z so that no single QuantImPy call gets more than
+    _MAX_CHUNK_VOXELS voxels.
+
+    QuantImPy adds up a contribution from every 2x2x2 cell between neighbouring
+    voxels, without padding the border. Consecutive chunks share ONE slice, so
+    every cell is counted exactly once and the sum equals the whole-volume result
+    (to floating-point rounding). Without the shared slice, the cells across each
+    cut would be missing. A volume up to _MAX_CHUNK_VOXELS is one chunk.
+
+    The foreground is every non-zero voxel. Each chunk is converted to bool on its
+    own, so there is never a full-size bool copy of the volume in memory.
+    """
+    n_z = image.shape[0]
+    slice_voxels = image.shape[1] * image.shape[2]
+    step = max(1, _MAX_CHUNK_VOXELS // slice_voxels - 1)  # a chunk holds step + 1 slices
+
+    totals = np.zeros(3)
+    for z0 in range(0, max(n_z - 1, 1), step):
+        chunk = image[z0:z0 + step + 1].astype(bool)  # + 1: the slice shared with the next chunk
+        _, surface, curvature, euler = mk.functionals(chunk, (res, res, res))
+        totals += (surface, curvature, euler)
+    return totals
+
 def minkowski_2d(image: np.ndarray, res: float = 1.0) -> dict:
     """Compute true Minkowski functionals for a single 2D binary image, plus
     their "specific" (density) versions, normalized by the physical area of
@@ -66,12 +99,15 @@ def minkowski_3d(image: np.ndarray, res: float = 1.0) -> dict:
     The foreground is every non-zero voxel. volume is the number of foreground
     voxels x voxel volume, so volume_fraction is the phase fraction (the
     porosity when the foreground is the pore space); the other functionals come from
-    QuantImPy, like the perimeter and Euler characteristic in minkowski_2d.
+    QuantImPy, like the perimeter and Euler characteristic in minkowski_2d. QuantImPy
+    is called on Z-chunks of the volume (see _functionals_3d_chunked), which gives the
+    same result as the whole volume and works for volumes of any size.
 
     res: voxel size (physical units per voxel, assumed isotropic).
     """
-    image = image.astype(bool)
-    _, surface, curvature, euler = mk.functionals(image, (res, res, res))
+    # no image.astype(bool) here: that would be a second full-size copy (2.2 GB
+    # for a 2980 x 855 x 855 volume) - each chunk is converted on its own instead.
+    surface, curvature, euler = _functionals_3d_chunked(image, res)
     volume = np.count_nonzero(image) * res ** 3  # see the note at the top of this module
 
     surface_area = surface * _SURFACE_NORM_3D
