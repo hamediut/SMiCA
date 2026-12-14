@@ -55,6 +55,8 @@ A GUI application for analyzing microstructure images using correlation function
 - 2D: area, perimeter, Euler characteristic (plus area fraction - the phase fraction of the foreground - specific perimeter, specific Euler characteristic).
 - 3D: volume, surface area, mean curvature, Euler characteristic (plus volume fraction - the phase fraction of the foreground, i.e. the porosity when the foreground is the pore space - specific surface area, specific mean curvature, specific Euler characteristic).
 - Computed via [QuantImPy](https://github.com/boeleman/quantimpy), with the library's internal Mecke-normalization constants corrected back out so the reported values are the true physical/topological quantities (matching the classical integral-geometry definitions), not QuantImPy's raw normalized output. The area/volume is the count of foreground pixels/voxels (QuantImPy leaves out the last row and column), so the area and volume fractions equal the phase fraction.
+- The 3D mean curvature (the integral of (k1 + k2)/2 over the surface) is computed by this app, with the same method as QuantImPy (Crofton's formula over 13 lattice directions; Ohser & Mücklich, 2000; Lang et al., 2001). QuantImPy's own value is wrong for concave surfaces: a negative count is stored in an unsigned integer and wraps around to a huge positive number. The mean curvature is positive for convex shapes (grains) and negative for concave ones (cavities, the pore space around grains); the background always has exactly minus the foreground's value. Accuracy is about 1% for structures without a preferred direction; structures lined up with the image axes come out lower (a cylinder along Z: 0.93 x its true value).
+- 3D volumes of any size: QuantImPy crashes on volumes of more than 2^31 voxels (e.g. 2980 x 855 x 855), so a volume is passed to it in Z-chunks that share one slice. This gives the same result as the whole volume and needs much less memory.
 - Single-image results in a table with CSV export, or evolution across a 2D/3D time series or 4D dataset (4D: one volume loaded at a time, as above).
 
 ### Connected Components & Shape Measurements
@@ -300,6 +302,9 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Version History
 
+- **Unreleased**
+  - Fix: 3D Minkowski functionals no longer crash the program on volumes of more than 2^31 voxels (e.g. a 4D time step of 2980 x 855 x 855); they are computed in Z-chunks, with the same result and less memory
+  - Fix: 3D mean curvature is now right for concave structures (cavities, pore space). QuantImPy returned a huge positive number whenever a count that should be negative wrapped around in an unsigned integer; the app now computes the mean curvature itself with signed counts. Convex structures inside the image give the same values as before; for structures cut by the image border the values change very slightly (0.004% on a 2980 x 855 x 855 sandstone volume)
 - **v0.4.0** (2026-12) - Large 4D datasets, manual cropping, compressed saving, chord length in physical units
   - Import time series where each time step is a subfolder of 2D slices; folders listed and slices read in parallel (much faster on network drives), with progress and Cancel while loading
   - `Process > Cropping > Crop Box`: centered square or any box in X/Y (typed or drawn on the image), Z range or cube for volumes - for 2D images, 2D/4D time series and 3D volumes. It replaces `Crop Center`, which has been removed
