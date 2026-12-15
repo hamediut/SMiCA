@@ -245,7 +245,7 @@ def cal_fn( polytope:np.ndarray, n:int)->np.ndarray:
         return np.full(np.shape(polytope), np.nan)
     return (polytope - phi ** n) / denominator
 
-def calculate_s2_4d(images: np.ndarray):
+def calculate_s2_4d(images: np.ndarray, progress_callback=None):
     """
     Calculate S2 and scaled S2 (F2) for a stack of 3D volumes (e.g. the random subvolumes
     of one size in REV() - a stack of samples, not a time series), and summarise them per r.
@@ -256,6 +256,8 @@ def calculate_s2_4d(images: np.ndarray):
     Args:
         images: 4D binary image array (values should be 0 and 1)
             Shape: (stack_number, depth, height, width)
+        progress_callback: optional; called as progress_callback(done, total) while it
+            runs, over the whole stack, in _s2_work() units.
     Returns:
     df_s2_grouped: a dataframe containing  average S2 values for all 3D volumes in the 4D stack.
     df_f2_grouped: a dataframe containing  average F2 values for all 3D volumes in the 4D stack.
@@ -263,9 +265,14 @@ def calculate_s2_4d(images: np.ndarray):
     """
     s2_list = []
     f2_list = []
+    work_per_volume = _s2_work(images.shape[1:])
+    total_work = images.shape[0] * work_per_volume
 
     for i in range(images.shape[0]):
-        s2_values = calculate_s2_periodic_3d(images[i])
+        s2_values = calculate_s2_periodic_3d(
+            images[i],
+            progress_callback=_shifted_progress(progress_callback, i * work_per_volume, total_work),
+        )
         s2_list.append(s2_values)
         f2_list.append(cal_fn(s2_values, n = 2))
     # s2--------------------
@@ -290,8 +297,9 @@ def calculate_s2_4d(images: np.ndarray):
 
 def REV(image: np.ndarray,
             img_size_list: List[int],
-            n_rand_samples: int)-> Dict[str, pd.DataFrame]:
-    
+            n_rand_samples: int,
+            progress_callback=None)-> Dict[str, pd.DataFrame]:
+
     """
     This function receives a 3D (XCT) image and calculates average S2 and F2 for the whole image and a number of random subvolumes.
     These average correlation functions can then be analysed to determine the REV for the image.
@@ -308,6 +316,11 @@ def REV(image: np.ndarray,
     n_rand_samples: int
     number of random images used for calculating REV. use 30 or more.
 
+    progress_callback: optional
+    called as progress_callback(done, total) while REV runs, so done / total is the fraction
+    finished. Each S2 (of a subvolume or of the whole volume) counts by its amount of work
+    (_s2_work()), so for a large volume most of the progress is the whole volume's S2.
+
     Returns
     --------
     It returns two dictionary: one for s2 (s2_3d_dict) and one for f2 (f2_3d_dict)
@@ -319,7 +332,11 @@ def REV(image: np.ndarray,
     s2_3d_dict = {}
     f2_3d_dict = {}
 
-    for image_size in img_size_list:
+    size_work = [n_rand_samples * _s2_work((size, size, size)) for size in img_size_list]
+    total_work = sum(size_work) + _s2_work(image.shape)
+    work_before = 0  # work of the sizes already finished
+
+    for image_size, work in zip(img_size_list, size_work):
 
         all_crops = np.zeros((n_rand_samples, image_size, image_size, image_size), dtype = np.uint8)
         for i in range(n_rand_samples):
@@ -331,15 +348,18 @@ def REV(image: np.ndarray,
             crop_image = image[x:x + image_size, y:y + image_size, z:z + image_size]
             all_crops[i] = crop_image
             
-        df_s2, df_f2 = calculate_s2_4d(all_crops)
+        df_s2, df_f2 = calculate_s2_4d(
+            all_crops,
+            progress_callback=_shifted_progress(progress_callback, work_before, total_work),
+        )
         s2_3d_dict[f'sub_{image_size}'] = df_s2
         f2_3d_dict[f'sub_{image_size}'] = df_f2
+        work_before += work
 
-        # print(f'{image_size} done !')
-    
-    print('Calculating S2 and F2 for the whole volume ...')
     # calculate S2 and f2 for the whole volume
-    s2_avg_original  = calculate_s2_periodic_3d(image)
+    s2_avg_original  = calculate_s2_periodic_3d(
+        image, progress_callback=_shifted_progress(progress_callback, work_before, total_work)
+    )
     f2_avg_original = cal_fn(s2_avg_original, n = 2)
 
     s2_3d_dict['original'] = s2_avg_original
@@ -351,7 +371,7 @@ def REV(image: np.ndarray,
 
 ## Funnctions for 2D RES analysis
 
-def calculate_two_point_list(images:np.ndarray) -> List[np.ndarray]:
+def calculate_two_point_list(images:np.ndarray, progress_callback=None) -> List[np.ndarray]:
     """
     This function calculates S2 and its scaled form (F2) for each of n_imgs 2D images
     (e.g. the random crops of one size in RES()) and returns them as two lists.
@@ -361,12 +381,19 @@ def calculate_two_point_list(images:np.ndarray) -> List[np.ndarray]:
 
     Parameters:
     images: np.ndarray of shape (n_imgs, img_size, img_size)
+    progress_callback: optional; called as progress_callback(done, total) while it runs,
+        over all n_imgs images, in _s2_work() units.
     """
     s2_list = []
     f2_list = []
+    work_per_image = _s2_work(images.shape[1:])
+    total_work = images.shape[0] * work_per_image
 
     for i in range(images.shape[0]):
-        s2_values = calculate_s2_periodic(images[i])
+        s2_values = calculate_s2_periodic(
+            images[i],
+            progress_callback=_shifted_progress(progress_callback, i * work_per_image, total_work),
+        )
         s2_list.append(s2_values)
         f2_list.append(cal_fn(s2_values, n= 2))
 
@@ -396,7 +423,8 @@ def list_to_df_two_point(s2_list:List[np.ndarray],
 
 def RES(image: np.ndarray,
             img_size_list: List[int],
-            n_rand_samples: int)-> Dict[str, pd.DataFrame]:
+            n_rand_samples: int,
+            progress_callback=None)-> Dict[str, pd.DataFrame]:
     
     """
     This function receives a 2D binary image and calculates average S2 and F2 for the whole image and a number of random crops.
@@ -414,6 +442,11 @@ def RES(image: np.ndarray,
     n_rand_samples: int
     number of random images used for calculating REV. use 30 or more.
 
+    progress_callback: optional
+    called as progress_callback(done, total) while RES runs, so done / total is the fraction
+    finished. Each S2 (of a crop or of the whole image) counts by its amount of work
+    (_s2_work()), the same way as in REV().
+
     Returns
     --------
     It returns two dictionary: one for s2 (s2_dict) and one for f2 (f2_dict)
@@ -421,12 +454,15 @@ def RES(image: np.ndarray,
     seed =33
     np.random.seed(seed)
     x_max, y_max = image.shape[:]
-    
+
     s2_dict = {}
     f2_dict = {}
 
+    size_work = [n_rand_samples * _s2_work((size, size)) for size in img_size_list]
+    total_work = sum(size_work) + _s2_work(image.shape)
+    work_before = 0  # work of the sizes already finished
 
-    for image_size in img_size_list:
+    for image_size, work in zip(img_size_list, size_work):
 
         all_crops = np.zeros((n_rand_samples, image_size, image_size), dtype = np.uint8)
         for i in range(n_rand_samples):
@@ -437,19 +473,22 @@ def RES(image: np.ndarray,
             crop_image = image[x:x + image_size, y:y + image_size]
             all_crops[i] = crop_image
             
-        s2_list, f2_list = calculate_two_point_list(all_crops)
-        
+        s2_list, f2_list = calculate_two_point_list(
+            all_crops,
+            progress_callback=_shifted_progress(progress_callback, work_before, total_work),
+        )
+
         s2_df, f2_df = list_to_df_two_point(s2_list, f2_list)
 
 
         s2_dict[f'sub_{image_size}'] = s2_df
         f2_dict[f'sub_{image_size}'] = f2_df
+        work_before += work
 
-        print(f'Image of size {image_size} done !')
-
-    print('Calculating S2 and F2 for the whole volume ...')
-    # calculate S2 and f2 for the whole volume
-    s2_avg_original  = calculate_s2_periodic(image)
+    # calculate S2 and f2 for the whole image
+    s2_avg_original  = calculate_s2_periodic(
+        image, progress_callback=_shifted_progress(progress_callback, work_before, total_work)
+    )
     f2_avg_original = cal_fn(s2_avg_original, n = 2)
 
     s2_dict['original'] = s2_avg_original
@@ -1120,7 +1159,73 @@ def _compute_s2_native_periodic(binary_image: np.ndarray, nt: int) -> np.ndarray
     return total / (2.0 * n_rows * n_cols)
 
 
-def calculate_s2_periodic(image_data: np.ndarray) -> np.ndarray:
+# Pixels/voxels of lines per progress report when an S2 calculation reports its progress
+# (_s2_periodic_with_progress): a fraction of a second on a large volume, and a whole
+# small crop at once.
+_S2_PROGRESS_CHUNK = 2**20
+
+
+def _s2_work(shape) -> int:
+    """
+    The amount of work of one periodic S2 calculation (calculate_s2_periodic(),
+    calculate_s2_periodic_3d()) on an image of this shape: every pixel/voxel is visited
+    once per axis, for each of the min(shape) // 2 distances. Progress is counted in these
+    units, so that REV()/RES() can weigh the small crops against the (much larger) whole
+    image and the progress bar moves evenly.
+    """
+    return len(shape) * math.prod(shape) * (min(shape) // 2)
+
+
+def _shifted_progress(progress_callback, before: int, total: int):
+    """
+    A progress callback for one part of a longer calculation: it passes the part's own
+    progress on as (before + done, total) of the whole calculation, where `before` is the
+    work of the parts already finished. None (no progress wanted) stays None.
+    """
+    if progress_callback is None:
+        return None
+    return lambda done, _part_total: progress_callback(before + done, total)
+
+
+@jit(nopython=True)
+def _add_s2_lines(lines: np.ndarray, nt: int, total: np.ndarray) -> None:
+    """Add the S2 pair counts of every line lines[a, b, :] to `total`, in place and in order."""
+    n = lines.shape[2]
+    for a in range(lines.shape[0]):
+        for b in range(lines.shape[1]):
+            total += _s2_native_periodic_line(lines[a, b, :], n, nt)
+
+
+def _s2_periodic_with_progress(binary: np.ndarray, nt: int, progress_callback) -> np.ndarray:
+    """
+    Periodic S2 of a 2D or 3D binary image, computed a chunk of lines at a time, calling
+    progress_callback(done, total) after each chunk (in _s2_work() units).
+
+    It adds up the same lines in the same order as _compute_s2_native_periodic() and
+    _compute_s2_native_periodic_3d(), so the result is identical, not just close.
+    """
+    if binary.ndim == 2:
+        # the rows, then the columns - each line as lines[a, 0, :]
+        line_sets = [binary[:, np.newaxis, :], binary.T[:, np.newaxis, :]]
+    else:
+        # the lines along axis 0, then 1, then 2 - each line as lines[a, b, :]
+        line_sets = [np.moveaxis(binary, axis, -1) for axis in range(3)]
+
+    total = np.zeros(nt, dtype=np.float64)
+    work = _s2_work(binary.shape)
+    done = 0
+    for lines in line_sets:
+        step = max(1, _S2_PROGRESS_CHUNK // (lines.shape[1] * lines.shape[2]))
+        for start in range(0, lines.shape[0], step):
+            chunk = lines[start:start + step]
+            _add_s2_lines(chunk, nt, total)
+            done += chunk.size * nt
+            progress_callback(done, work)
+    # each axis gives one trial per pixel/voxel -> every axis weighs equally
+    return total / (binary.ndim * binary.size)
+
+
+def calculate_s2_periodic(image_data: np.ndarray, progress_callback=None) -> np.ndarray:
     """
     Periodic two-point probability function S2(r) of a 2D binary image - the S2 used
     everywhere in the app: polytope plots, RES, and Chord Length.
@@ -1134,6 +1239,8 @@ def calculate_s2_periodic(image_data: np.ndarray) -> np.ndarray:
 
     Args:
         image_data: 2D binary image array (values should be 0 and 1); need not be square.
+        progress_callback: optional; called as progress_callback(done, total) while it
+            runs, in _s2_work() units. The result is the same with or without it.
 
     Returns:
         1D array of S2 values, r = 0..Nt-1 where Nt = min(image_data.shape) // 2
@@ -1143,6 +1250,8 @@ def calculate_s2_periodic(image_data: np.ndarray) -> np.ndarray:
 
     nt = min(image_data.shape) // 2  # same length as calculate_s2() returns
     binary = (image_data != 0).astype(np.uint8)
+    if progress_callback is not None:
+        return _s2_periodic_with_progress(binary, nt, progress_callback)
     return _compute_s2_native_periodic(binary, nt)
 
 
@@ -1324,7 +1433,7 @@ def _compute_s2_native_periodic_3d(binary_image: np.ndarray, nt: int) -> np.ndar
     return total / (3.0 * n0 * n1 * n2)
 
 
-def calculate_s2_periodic_3d(image_data: np.ndarray) -> np.ndarray:
+def calculate_s2_periodic_3d(image_data: np.ndarray, progress_callback=None) -> np.ndarray:
     """
     Periodic two-point probability function S2(r) of a 3D binary volume - the S2 used
     everywhere in the app for 3D data: polytope plots, REV (calculate_s2_4d()), and
@@ -1337,6 +1446,8 @@ def calculate_s2_periodic_3d(image_data: np.ndarray) -> np.ndarray:
 
     Args:
         image_data: 3D binary image array (values should be 0 and 1); need not be cubic.
+        progress_callback: optional; called as progress_callback(done, total) while it
+            runs, in _s2_work() units. The result is the same with or without it.
 
     Returns:
         1D array of S2 values, r = 0..Nt-1 where Nt = min(image_data.shape) // 2
@@ -1347,6 +1458,8 @@ def calculate_s2_periodic_3d(image_data: np.ndarray) -> np.ndarray:
     nt = min(image_data.shape) // 2
 
     binary = (image_data != 0).astype(np.uint8)
+    if progress_callback is not None:
+        return _s2_periodic_with_progress(binary, nt, progress_callback)
     return _compute_s2_native_periodic_3d(binary, nt)
 
 

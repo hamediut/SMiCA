@@ -38,7 +38,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    # Keep console=True - see the comment in main.py's frozen-app block for why
+    # Keep console=True - see detach_console() in main.py for why
     # (a windowed-subsystem build crashes here; the console window is hidden at
     # runtime instead, which gets the same result without the crash).
     console=True,
