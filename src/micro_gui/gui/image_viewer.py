@@ -86,7 +86,11 @@ class REVCalculationThread(QThread):
     """
     finished = Signal(object, object) # Emits (s2_dict, f2_dict)
     error = Signal(str)
-    progress = Signal(str)  # Optional: to show progress
+    # (thousandths done, 1000): REV()/RES() report their progress in units of work that
+    # don't fit in a Qt int for a large volume, so it is passed on as a fraction instead.
+    progress = Signal(int, int)
+
+    PROGRESS_STEPS = 1000
 
     def __init__(self, image_data: np.ndarray,
                   img_size_list: List[int] = [32, 64, 128],
@@ -96,24 +100,27 @@ class REVCalculationThread(QThread):
         self.img_size_list = img_size_list
         self.n_rand_samples = n_rand_samples
         self.calculation_type = 'REV'  # Default, will be updated in run()
+        self._last_progress = -1  # last value `progress` emitted (see _report_progress)
 
     def run(self):
         """Run REV or RES calculation in background thread."""
-        
+
         try:
             # check if image is 2D or 3D
             if self.image_data.ndim == 2:
                  # 2D image - calculate RES
                  s2_dict, f2_dict = RES(self.image_data,
                                         self.img_size_list,
-                                       self.n_rand_samples
+                                       self.n_rand_samples,
+                                       progress_callback=self._report_progress,
                                        )
                  self.calculation_type = "RES"
             elif self.image_data.ndim == 3:
                 # 3D image - calculate REV
                 s2_dict, f2_dict = REV(self.image_data,
                                        self.img_size_list,
-                                       self.n_rand_samples
+                                       self.n_rand_samples,
+                                       progress_callback=self._report_progress,
                                        )
                 self.calculation_type = "REV"
             else:
@@ -122,6 +129,14 @@ class REVCalculationThread(QThread):
             self.finished.emit(s2_dict, f2_dict)
         except Exception as e:
             self.error.emit(str(e))
+
+    def _report_progress(self, done: int, total: int):
+        """REV()/RES() progress -> `progress`, in thousandths, emitted only when that
+        number changes (REV/RES report far more often than the bar can move)."""
+        steps = self.PROGRESS_STEPS * done // total if total > 0 else self.PROGRESS_STEPS
+        if steps != self._last_progress:
+            self._last_progress = steps
+            self.progress.emit(steps, self.PROGRESS_STEPS)
 
 class PolytopeCalculationThread(QThread):
     """
@@ -3396,10 +3411,17 @@ class ImageViewer(QMainWindow):
         # img_size_list = [s for s in img_size_list if s < min_dim]
         # n_rand_samples = 30  # Example number of random samples
 
-        # Show progress bar in status bar
+        # Determinate progress bar in the status bar, in thousandths (see REVCalculationThread),
+        # driven by _on_rev_progress
         self.progress_bar.setVisible(True)
-        self.status_bar.showMessage(f"Calculating {calc_name} with sizes {img_size_list}, {n_rand_samples} samples...")
-        
+        self.progress_bar.setMaximum(REVCalculationThread.PROGRESS_STEPS)
+        self.progress_bar.setValue(0)
+        self._evolution_start_time = time.perf_counter()
+        self._evolution_description = (
+            f"Calculating {calc_name} with sizes {img_size_list}, {n_rand_samples} samples"
+        )
+        self.status_bar.showMessage(f"{self._evolution_description}: 0%")
+
         # Process events to ensure UI updates
         QApplication.processEvents()
 
@@ -3409,9 +3431,24 @@ class ImageViewer(QMainWindow):
             img_size_list,
             n_rand_samples
         )
+        self.rev_thread.progress.connect(self._on_rev_progress)
         self.rev_thread.finished.connect(self.on_rev_finished)
         self.rev_thread.error.connect(self.on_rev_error)
         self.rev_thread.start()
+
+    def _on_rev_progress(self, done: int, total: int):
+        """Move the REV/RES progress bar, with the percentage and estimated time left in
+        the status bar. Like on_evolution_progress, but REV/RES count thousandths of their
+        work rather than slices, so the message shows a percentage instead of a count."""
+        self.progress_bar.setValue(done)
+
+        elapsed = time.perf_counter() - self._evolution_start_time
+        eta_text = ""
+        if done > 0:
+            remaining = elapsed / done * (total - done)
+            eta_text = f" - about {remaining:.0f}s remaining"
+
+        self.status_bar.showMessage(f"{self._evolution_description}: {done / total:.0%}{eta_text}")
 
     def on_rev_finished(self, s2_dict: dict, f2_dict: dict):
         """
@@ -3425,6 +3462,7 @@ class ImageViewer(QMainWindow):
         calc_type = self.rev_thread.calculation_type
 
         self.progress_bar.setVisible(False)
+        self.progress_bar.setMaximum(0)  # restore indeterminate default for other calculations
 
         # Create a new window to display the REV plot
         rev_window = RevPlotWindow(s2_dict, f2_dict, calc_type, self)
@@ -3440,6 +3478,7 @@ class ImageViewer(QMainWindow):
             error_msg: Error message
         """
         self.progress_bar.setVisible(False)
+        self.progress_bar.setMaximum(0)
         QMessageBox.critical(self, "REV Error", f"Error calculating REV:\n{error_msg}")
         self.status_bar.showMessage(f"Error: {error_msg}")
 

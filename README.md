@@ -49,6 +49,7 @@ A GUI application for analyzing microstructure images using correlation function
 ### Representative Elementary Volume/Size (REV/RES)
 
 - REV (3D) / RES (2D) analysis using S2 and F2 across randomly sampled sub-volumes, following [Amiri et al., 2024](https://doi.org/10.1029/2024JH000178).
+- A progress bar in the status bar shows how far the calculation is (in percent) and about how long is left.
 - The curves of the whole image and of every sub-volume size (mean and standard deviation over the random samples) can be exported as CSV - S2 or F2, whichever tab is shown.
 
 ### Minkowski Functionals
@@ -305,6 +306,9 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Version History
 
+- **v0.5.1** (2026-12) - Fix REV/RES in the installed app, with a progress bar
+  - Fix: REV (3D) and RES (2D) failed in the installed app with "[WinError 6] The handle is invalid" (they worked when run from source). The app hides its console window at startup, and REV/RES printed progress messages to that closed console. They no longer print anything, and anything else the app prints now goes nowhere instead of failing
+  - REV/RES show their progress in the status bar: a progress bar in percent, with the estimated time left. The S2 of the whole image counts by its size, so the bar moves evenly also while that (usually longest) step runs
 - **v0.5.0** (2026-12) - Remove Speckles: clean segmentation noise once, before any analysis
   - `Process > Remove Speckles`: remove isolated specks of the foreground and fill isolated specks of the background, up to a chosen size (default 1 pixel/voxel each, face connectivity), before any analysis - so segmentation noise no longer swamps the Euler characteristic, and every analysis uses the same cleaned image. For 2D images, 2D time series, 3D volumes of any size and 4D time series (applied to every time step as it loads, and recorded in `export_info.json` by `Save As > Time Series`)
 - **v0.4.1** (2026-12) - Minkowski functionals: no crash on large 3D volumes, correct mean curvature for concave structures

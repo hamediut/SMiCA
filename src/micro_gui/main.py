@@ -5,6 +5,35 @@ Main entry point for the Micro_GUI application.
 import sys
 import os
 
+
+def detach_console():
+    """
+    Detach the packaged app from its console window, and send its output nowhere.
+
+    Detach from the console window instead of building with console=False (a
+    windowed-subsystem exe). Confirmed by direct A/B test: with the VC++ runtime DLLs
+    excluded from the bundle (required - see SMiCA.spec), a windowed-subsystem build
+    crashes (STATUS_STACK_BUFFER_OVERRUN in Qt6Core.dll) on startup, while a
+    console-subsystem build with its console detached at runtime does not. Keep the
+    .spec on console=True. FreeConsole() (rather than hiding the console window via
+    its HWND) avoids a ctypes pitfall - GetConsoleWindow() returns a 64-bit handle,
+    and without an explicit restype ctypes truncates it to 32 bits, so ShowWindow()
+    was acting on a corrupted handle: the console would flash, then behave as if
+    only half-hidden (minimized but still present, closing it killed the app).
+
+    FreeConsole() also removes the console that sys.stdout and sys.stderr write to,
+    so every later print() raised OSError [WinError 6] "The handle is invalid" - this
+    is why REV/RES, which printed progress messages up to v0.5.0, failed in the
+    installed app while working from source. Both streams are therefore pointed at the
+    null device, so a print() anywhere can't fail like that again. It is opened as
+    utf-8 so that text the Windows default encoding can't write (e.g. Greek letters)
+    can't raise an encoding error there either.
+    """
+    import ctypes
+    ctypes.windll.kernel32.FreeConsole()
+    sys.stdout = sys.stderr = open(os.devnull, 'w', encoding='utf-8')
+
+
 # Fix Qt plugin path issue for frozen applications
 if hasattr(sys, 'frozen'):
     _pyside6_dir = os.path.join(sys._MEIPASS, 'PySide6')
@@ -29,18 +58,8 @@ if hasattr(sys, 'frozen'):
         _pyside6_dir, 'plugins', 'platforms'
     )
 
-    # Detach from the console window instead of building with console=False (a
-    # windowed-subsystem exe). Confirmed by direct A/B test: with the VC++ runtime DLLs
-    # excluded from the bundle (required - see SMiCA.spec), a windowed-subsystem build
-    # crashes (STATUS_STACK_BUFFER_OVERRUN in Qt6Core.dll) on startup, while a
-    # console-subsystem build with its console detached at runtime does not. Keep the
-    # .spec on console=True. FreeConsole() (rather than hiding the console window via
-    # its HWND) avoids a ctypes pitfall - GetConsoleWindow() returns a 64-bit handle,
-    # and without an explicit restype ctypes truncates it to 32 bits, so ShowWindow()
-    # was acting on a corrupted handle: the console would flash, then behave as if
-    # only half-hidden (minimized but still present, closing it killed the app).
-    import ctypes
-    ctypes.windll.kernel32.FreeConsole()
+    # Hide the console window (see detach_console() for why it's done this way).
+    detach_console()
 else:
     import PySide6
     plugin_path = os.path.join(os.path.dirname(PySide6.__file__), 'plugins', 'platforms')
