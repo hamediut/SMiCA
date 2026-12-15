@@ -73,6 +73,10 @@ from .connected_components_settings_dialog import ConnectedComponentsSettingsDia
 from .crop_box_dialog import CropBoxDialog
 from ..processing.cropping import CropBox, combine_crop_boxes, crop_image
 
+# speckle removal
+from .speckle_removal_dialog import SpeckleRemovalDialog
+from ..processing.speckles import SpeckleSettings, remove_speckles
+
 ## caclulation threads for background processing, so GUI remains responsive
 
 class REVCalculationThread(QThread):
@@ -267,12 +271,15 @@ class ChordLengthEvolutionStreamingThread(QThread):
     progress = Signal(int, int)  # (completed, total)
 
     def __init__(self, volume_sources, step: int, num_points: int,
-                 stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None):
+                 stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None,
+                 speckles=None):
         super().__init__()
         self.volume_sources = volume_sources
-        # Recorded for the whole series (Process > Cropping / Binarize), applied as each volume loads.
+        # Recorded for the whole series (Process > Cropping / Binarize / Remove Speckles), applied
+        # as each volume loads (see load_volume).
         self.crop_box = crop_box
         self.foreground_value = foreground_value
+        self.speckles = speckles
         self.step = step
         self.num_points = num_points
         self.stack_labels = stack_labels
@@ -296,7 +303,8 @@ class ChordLengthEvolutionStreamingThread(QThread):
             results_list = []
             for i, pos in enumerate(array_positions):
                 volume = load_volume(self.volume_sources[pos], crop_box=self.crop_box,
-                                     foreground_value=self.foreground_value)
+                                     foreground_value=self.foreground_value,
+                                     speckles=self.speckles)
                 result = compute_chord_length_result(
                     volume, phase=1, num_points=self.num_points,
                 )
@@ -378,12 +386,15 @@ class MinkowskiEvolutionStreamingThread(QThread):
     progress = Signal(int, int)
 
     def __init__(self, volume_sources, step: int, resolution: float,
-                 stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None):
+                 stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None,
+                 speckles=None):
         super().__init__()
         self.volume_sources = volume_sources
-        # Recorded for the whole series (Process > Cropping / Binarize), applied as each volume loads.
+        # Recorded for the whole series (Process > Cropping / Binarize / Remove Speckles), applied
+        # as each volume loads (see load_volume).
         self.crop_box = crop_box
         self.foreground_value = foreground_value
+        self.speckles = speckles
         self.step = step
         self.resolution = resolution
         self.stack_labels = stack_labels
@@ -409,7 +420,8 @@ class MinkowskiEvolutionStreamingThread(QThread):
                 # one volume in memory at a time - overwritten (and garbage
                 # collected) the moment the next iteration loads a new one
                 volume = load_volume(self.volume_sources[pos], crop_box=self.crop_box,
-                                     foreground_value=self.foreground_value)
+                                     foreground_value=self.foreground_value,
+                                     speckles=self.speckles)
                 results_list.append(minkowski_3d(volume, res=self.resolution))
                 self.progress.emit(i + 1, total)
 
@@ -622,12 +634,15 @@ class SliceEvolutionStreamingThread(QThread):
     def __init__(self, volume_sources, selected_polytopes: List[str], step: int,
                  reference_index: int = 0, compute_omega: bool = True,
                  compute_delta_omega: bool = True, signed_delta_omega: bool = False,
-                 stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None):
+                 stack_labels=None, reverse: bool = False, crop_box=None, foreground_value=None,
+                 speckles=None):
         super().__init__()
         self.volume_sources = volume_sources
-        # Recorded for the whole series (Process > Cropping / Binarize), applied as each volume loads.
+        # Recorded for the whole series (Process > Cropping / Binarize / Remove Speckles), applied
+        # as each volume loads (see load_volume).
         self.crop_box = crop_box
         self.foreground_value = foreground_value
+        self.speckles = speckles
         self.selected_polytopes = selected_polytopes
         self.step = step
         self.reference_index = reference_index
@@ -658,7 +673,8 @@ class SliceEvolutionStreamingThread(QThread):
                 # one volume in memory at a time - overwritten (and garbage collected)
                 # the moment the next iteration loads a new one
                 volume = load_volume(self.volume_sources[pos], crop_box=self.crop_box,
-                                     foreground_value=self.foreground_value)
+                                     foreground_value=self.foreground_value,
+                                     speckles=self.speckles)
                 raw, scaled = compute_3d_polytope_curves(volume, self.selected_polytopes)
                 raw_curves_list.append(raw)
                 scaled_curves_list.append(scaled)
@@ -681,6 +697,36 @@ class SliceEvolutionStreamingThread(QThread):
             self.finished.emit(slice_indices, raw_curves_list, scaled_curves_list, omega_dict, delta_omega_dict)
         except Exception as e:
             self.error.emit(str(e))
+
+class SpeckleRemovalThread(QThread):
+    """
+    Process > Remove Speckles in the background: ~15 s for a 2980 x 855 x 855 volume with
+    the default settings (minutes for larger speck sizes) - too long to freeze the window.
+
+    Cleans a COPY of the image (see remove_speckles), so whatever still uses the
+    original - e.g. a Save As still writing it - keeps it unchanged.
+    """
+
+    finished = Signal(object, int, int)  # (cleaned image, voxels removed, voxels filled)
+    error = Signal(str)
+    progress = Signal(int, int)  # (slices done, total) - see remove_speckles
+
+    def __init__(self, image_data: np.ndarray, settings: SpeckleSettings, per_frame_2d: bool):
+        super().__init__()
+        self.image_data = image_data
+        self.settings = settings
+        self.per_frame_2d = per_frame_2d
+
+    def run(self):
+        try:
+            cleaned = self.image_data.copy()
+            self.image_data = None  # not needed any more: the original can be freed once replaced
+            removed, filled = remove_speckles(cleaned, self.settings, per_frame_2d=self.per_frame_2d,
+                                              progress_callback=self.progress.emit)
+            self.finished.emit(cleaned, removed, filled)
+        except Exception as e:
+            self.error.emit(str(e))
+
 
 class SaveImageThread(QThread):
     """
@@ -741,17 +787,18 @@ class ExportTimeSeriesThread(QThread):
     volume_started = Signal(int, int, str)  # (number from 1, volumes to write, file name)
 
     def __init__(self, folder: str, file_names: List[str], volume_sources,
-                 crop_box=None, foreground_value=None):
+                 crop_box=None, foreground_value=None, speckles=None):
         super().__init__()
         self.folder = folder
         self.file_names = file_names
         self.volume_sources = volume_sources
         self.crop_box = crop_box
         self.foreground_value = foreground_value
+        self.speckles = speckles
 
     def _load_time_step(self, t, progress_callback, should_cancel):
         return load_volume(self.volume_sources[t], crop_box=self.crop_box,
-                           foreground_value=self.foreground_value,
+                           foreground_value=self.foreground_value, speckles=self.speckles,
                            progress_callback=progress_callback, should_cancel=should_cancel)
 
     def run(self):
@@ -848,13 +895,18 @@ class ImageViewer(QMainWindow):
 
         # 4D time series only - settings for the series as a whole. They can't be applied
         # to the volumes on disk, so they are recorded here and applied to every volume as
-        # it is loaded: by the *StreamingThread calculations, Preview Time Step and
-        # File > Save As > Time Series. The preview shows them applied already.
+        # it is loaded (in this order, see load_volume): by the *StreamingThread
+        # calculations, Preview Time Step and File > Save As > Time Series. The preview
+        # shows them applied already.
         # Crop box (Process > Cropping), in the coordinates of the ORIGINAL volumes - each
         # new crop is combined with the earlier ones (see combine_crop_boxes).
         self.series_crop_box: Optional[CropBox] = None
         # Process > Binarize's foreground value, or None if not binarized.
         self.series_foreground_value = None
+        # Process > Remove Speckles' settings, or None if not applied. Applied last, so
+        # once it is set the series can't be cropped or binarized any more (the preview
+        # would then no longer match the time steps as they load).
+        self.series_speckles: Optional[SpeckleSettings] = None
         # One name per time step (its subfolder's name, or its file name without ".tif") -
         # File > Save As > Time Series names the exported files after them.
         self.time_step_names: Optional[List[str]] = None
@@ -868,6 +920,13 @@ class ImageViewer(QMainWindow):
 
         # Crop Box: the open (non-modal) settings dialog, if any.
         self.crop_box_dialog: Optional[CropBoxDialog] = None
+
+        # Process > Remove Speckles: the background thread cleaning the image, if any.
+        self.speckle_thread: Optional[SpeckleRemovalThread] = None
+
+        # A single image, volume or 2D time series: what was done to it since it was
+        # loaded, e.g. ["box crop"] - shown in the window title after the file name.
+        self._image_notes: List[str] = []
 
         # File > Save As: the background thread writing the image to disk, if any.
         self.save_thread: Optional[SaveImageThread] = None
@@ -974,7 +1033,8 @@ class ImageViewer(QMainWindow):
         save_series_action = save_as_menu.addAction("&Time Series (one TIFF per time step)...")
         save_series_action.setStatusTip(
             "Save every time step of a 4D time series as one multi-page TIFF in a folder, with "
-            "the crop and binarization applied - e.g. to work on a large dataset from local files")
+            "the crop, binarization and speckle removal applied - e.g. to work on a large dataset "
+            "from local files")
         save_series_action.triggered.connect(self.save_as_time_series)
 
         file_menu.addSeparator()
@@ -1006,10 +1066,21 @@ class ImageViewer(QMainWindow):
 
         preview_step_action = cropping_menu.addAction("Preview &Time Step...")
         preview_step_action.setStatusTip(
-            "Time series of 3D volumes: show another time step, with the crop and binarization "
-            "applied, e.g. to check that the crop still fits the sample there"
+            "Time series of 3D volumes: show another time step, with the crop, binarization and "
+            "speckle removal applied, e.g. to check that the crop still fits the sample there"
         )
         preview_step_action.triggered.connect(self.open_preview_time_step_dialog)
+
+        # After cropping and binarizing (a 4D time series can't be cropped or binarized
+        # any more once its speckles are removed - see _series_speckles_block).
+        process_menu.addSeparator()
+
+        speckles_action = process_menu.addAction("Remove &Speckles...")
+        speckles_action.setStatusTip(
+            "Binary images: remove isolated specks of the foreground and fill isolated specks "
+            "of the background (segmentation noise), so every calculation uses the cleaned image"
+        )
+        speckles_action.triggered.connect(self.open_remove_speckles_dialog)
 
         # SMD menu
         smd_menu = menubar.addMenu("&SMDs")
@@ -1346,7 +1417,8 @@ class ImageViewer(QMainWindow):
         since it can't be saved as a sequence.
 
         keep_series_settings=True keeps the 4D time series settings (series crop box,
-        foreground value, time step names, previewed time step) - for a crop or another
+        foreground value, speckle removal, time step names, previewed time step), and the
+        notes on what was done to an image (e.g. "box crop") - for a crop or another
         preview of the SAME dataset. Any other load resets them, so they never carry over
         to a different dataset.
         """
@@ -1384,6 +1456,8 @@ class ImageViewer(QMainWindow):
         if not keep_series_settings:
             self.series_crop_box = None
             self.series_foreground_value = None
+            self.series_speckles = None
+            self._image_notes = []
             self.time_step_names = None
             self.preview_time_index = 0
             self.series_source_dtype = None
@@ -1446,7 +1520,8 @@ class ImageViewer(QMainWindow):
         """
         Window-title label for a 4D time series: the folder name, plus what the viewer
         records for the whole series - so it's always visible that calculations and the
-        export will apply them. e.g. "Interior_mask (preview: time step 5, cropped, foreground = 2)".
+        export will apply them. e.g. "Interior_mask (preview: time step 5, cropped,
+        foreground = 2, specks removed ≤ 1, filled ≤ 1)".
         """
         name = os.path.basename(os.path.normpath(self.current_file_path)) if self.current_file_path else "time series"
         notes = []
@@ -1456,15 +1531,26 @@ class ImageViewer(QMainWindow):
             notes.append("cropped")
         if self.series_foreground_value is not None:
             notes.append(f"foreground = {self.series_foreground_value}")
+        if self.series_speckles is not None:
+            notes.append(self.series_speckles.short_description())
         return f"{name} ({', '.join(notes)})" if notes else name
 
+    def _image_source_label(self) -> str:
+        """
+        Window-title label for a single image, volume or 2D time series: the file (or
+        folder) name, plus what was done to it since it was loaded (self._image_notes),
+        e.g. "sample.tif (box crop, specks removed ≤ 1, filled ≤ 1)".
+        """
+        name = os.path.basename(os.path.normpath(self.current_file_path)) if self.current_file_path else "image"
+        return f"{name} ({', '.join(self._image_notes)})" if self._image_notes else name
 
-    def _load_volumes_with_progress(self, volume_sources, crop_box=None,
-                                    foreground_value=None) -> Optional[List[np.ndarray]]:
+
+    def _load_volumes_with_progress(self, volume_sources, crop_box=None, foreground_value=None,
+                                    speckles=None) -> Optional[List[np.ndarray]]:
         """
         Load each source with load_volume() - a multi-page TIF, or a list of 2D slice files
         read into one (N, Y, X) stack - behind a progress dialog with a Cancel button.
-        crop_box and foreground_value are passed on to load_volume.
+        crop_box, foreground_value and speckles are passed on to load_volume.
 
         Runs on the GUI thread, but stays responsive: load_volume reads the slice files on
         parallel threads and calls back here every 0.1 s, which repaints the window. Loading
@@ -1496,8 +1582,16 @@ class ImageViewer(QMainWindow):
                     progress.setLabelText(f"{prefix}read {done} of {total} slices")
                     QApplication.processEvents()  # repaint, and let Cancel be clicked
 
+                def on_speckle_progress(done, total, prefix=prefix):
+                    progress.setMaximum(total)
+                    progress.setValue(done)
+                    progress.setLabelText(f"{prefix}removing speckles")
+                    QApplication.processEvents()
+
                 volume = load_volume(source, crop_box=crop_box, foreground_value=foreground_value,
-                                     progress_callback=on_progress, should_cancel=progress.wasCanceled)
+                                     speckles=speckles, progress_callback=on_progress,
+                                     should_cancel=progress.wasCanceled,
+                                     speckle_progress_callback=on_speckle_progress)
                 if volume is None:
                     return None  # cancelled
                 volumes.append(volume)
@@ -1768,8 +1862,8 @@ class ImageViewer(QMainWindow):
         self.status_bar.showMessage(f"{self._evolution_description}: 0/{total}")
 
         # The thread keeps its own reference to the array, so it writes exactly what was
-        # shown when Save was chosen, even if the user binarizes or crops in the meantime
-        # (those make a new array rather than changing this one).
+        # shown when Save was chosen, even if the user binarizes, crops or removes speckles in
+        # the meantime (those make a new array rather than changing this one).
         self.save_thread = SaveImageThread(image, destination, file_names)
         self.save_thread.progress.connect(self.on_evolution_progress)
         self.save_thread.finished.connect(self.on_save_finished)
@@ -1782,8 +1876,9 @@ class ImageViewer(QMainWindow):
         multi-page TIFF (compressed losslessly with Deflate - every value is kept exactly)
         in a folder the user picks, named after the time
         step's subfolder or file - saved as the data is shown: with the series crop applied,
-        and binarized only if the user binarized it (Process > Binarize), otherwise with
-        all the original labels.
+        binarized only if the user binarized it (Process > Binarize), otherwise with all
+        the original labels, and cleaned if the user removed speckles (Process > Remove
+        Speckles).
 
         Meant for large datasets read from a slow network share: each time step is read
         once (only the slices inside the crop), and the exported folder can then be
@@ -1856,12 +1951,15 @@ class ImageViewer(QMainWindow):
                      f"Z {box.z_start}-{box.z_stop - 1} of the original volumes")
         values_text = (f"binarized 0/1 (foreground = {fg})" if binarized
                        else "the original labels (not binarized)")
+        speckles = self.series_speckles
+        speckles_text = "none removed" if speckles is None else speckles.describe("voxel")
         lines = [
             f"Export {n_steps} time steps as one TIFF file each, to:\n{folder}\n",
             f"Each volume: {shape[2]} x {shape[1]} x {shape[0]} (X x Y x Z), "
             f"{volume_bytes / 1e9:.2f} GB in memory",
             f"Crop: {crop_text}",
             f"Values: {values_text}",
+            f"Speckles: {speckles_text}",
             f"Files: {file_names[0]} ... {file_names[-1]}",
             "Compression: Deflate (lossless) - segmented images usually shrink 10-20x",
         ]
@@ -1886,6 +1984,7 @@ class ImageViewer(QMainWindow):
         info = make_export_info(
             source_folder, box, fg, binarized, shape, export_dtype,
             time_steps=list(zip(file_names, self.time_step_names, self.stack_labels or range(n_steps))),
+            speckles=speckles,
         )
         try:
             old_info = read_export_info(folder)
@@ -1937,6 +2036,7 @@ class ImageViewer(QMainWindow):
 
         self.export_thread = ExportTimeSeriesThread(
             folder, file_names, self.current_volume_sources, crop_box=box, foreground_value=fg,
+            speckles=speckles,
         )
 
         # Non-modal: the viewer stays usable during an export that can take hours.
@@ -2061,6 +2161,8 @@ class ImageViewer(QMainWindow):
                 "To choose another foreground value, import it again."
             )
             return
+        if self._series_speckles_block("binarized"):
+            return
 
         unique_values = distinct_values(self.current_image_data)
         if len(unique_values) <= 1:
@@ -2106,6 +2208,150 @@ class ImageViewer(QMainWindow):
                         "when it is loaded for a calculation.")
         QMessageBox.information(self, "Binarization Complete", message)
 
+    def _series_speckles_block(self, action: str) -> bool:
+        """
+        A 4D time series whose speckles were removed can't be cropped or binarized any
+        more: every time step is loaded cropped, then binarized, then cleaned (see
+        load_volume), but the preview was cleaned BEFORE such a change, so it would no
+        longer match the time steps as they load. Tells the user and returns True when
+        that is the case. action: "cropped" or "binarized", for the message.
+        """
+        if self.data_mode != '4d_time_series_streaming' or self.series_speckles is None:
+            return False
+        QMessageBox.information(
+            self, "Speckles Already Removed",
+            f"Speckles were already removed from this time series, so it can't be {action} any "
+            "more: every time step is cropped and binarized before its speckles are removed.\n\n"
+            "To change the crop or the foreground, import the time series again and remove "
+            "the speckles last."
+        )
+        return True
+
+    def open_remove_speckles_dialog(self):
+        """
+        Process > Remove Speckles...: remove isolated specks of the foreground and fill
+        isolated specks of the background (see processing/speckles.py), so that every
+        calculation afterwards uses the cleaned image. Needs a binary (0/1) image:
+            - a 2D image, or a 2D time series (each frame on its own, with the 2D rule),
+            - a 3D volume,
+            - a 4D time series: the preview is cleaned now, and the settings are recorded
+              (series_speckles), so every other time step is cleaned the same way as it
+              is loaded.
+        Runs in the background (SpeckleRemovalThread); the result is applied in
+        on_speckles_removed.
+        """
+        if self.current_image_data is None:
+            QMessageBox.warning(self, "No Image", "Please open an image first.")
+            return
+        if self.speckle_thread is not None and self.speckle_thread.isRunning():
+            QMessageBox.information(self, "Remove Speckles", "Speckles are being removed already - please wait for it to finish.")
+            return
+
+        is_series = self.data_mode == '4d_time_series_streaming'
+        if is_series and self.series_speckles is not None:
+            QMessageBox.information(
+                self, "Speckles Already Removed",
+                f"Speckles were already removed from this time series "
+                f"({self.series_speckles.describe('voxel')}).\n\n"
+                "To use other settings, import the time series again."
+            )
+            return
+
+        is_binary, values = self.validate_binary_image(self.current_image_data)
+        if not is_binary:
+            QMessageBox.warning(
+                self, "Binarization Required",
+                f"Remove Speckles needs a binary image (0 and 1), but this one has the values "
+                f"{list(values)}.\n\nUse Process > Binarize first."
+            )
+            return
+
+        # A 2D time series is stacked as (T, H, W), like a volume - each frame is cleaned
+        # on its own, with the 2D rule.
+        per_frame_2d = self.data_mode == 'time_series'
+        is_3d = self.current_image_data.ndim == 3 and not per_frame_2d
+        note = ""
+        if is_series:
+            note = ("Time series of 3D volumes: the time step shown is cleaned now, every other "
+                    "one as it is loaded (calculations, Preview Time Step, Save As > Time Series). "
+                    "Crop and binarize first: afterwards the series can't be cropped or binarized "
+                    "any more.")
+        elif per_frame_2d:
+            note = "Time series of 2D images: each frame is cleaned on its own."
+
+        dialog = SpeckleRemovalDialog(is_3d=is_3d, note=note, parent=self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        # Applied when the thread finishes, and only if the image is still the same one -
+        # the window stays usable meanwhile (see on_speckles_removed). A weak reference
+        # doesn't keep the image alive by itself.
+        self._speckle_image_ref = weakref.ref(self.current_image_data)
+        self._speckle_settings = dialog.get_settings()
+        self._speckle_unit = "voxel" if is_3d else "pixel"
+
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self._evolution_start_time = time.perf_counter()
+        self._evolution_description = "Removing speckles"
+        self.status_bar.showMessage("Removing speckles...")
+
+        self.speckle_thread = SpeckleRemovalThread(self.current_image_data, self._speckle_settings, per_frame_2d)
+        self.speckle_thread.progress.connect(self._on_speckle_progress)
+        self.speckle_thread.finished.connect(self.on_speckles_removed)
+        self.speckle_thread.error.connect(self.on_speckle_error)
+        self.speckle_thread.start()
+
+    def _on_speckle_progress(self, done: int, total: int):
+        self.progress_bar.setMaximum(total)
+        self.on_evolution_progress(done, total)
+
+    def on_speckles_removed(self, cleaned: np.ndarray, removed: int, filled: int):
+        """The SpeckleRemovalThread is done: show the cleaned image and use it from now on."""
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setMaximum(0)  # restore indeterminate default for other calculations
+
+        if self._speckle_image_ref() is not self.current_image_data:
+            QMessageBox.warning(
+                self, "Image Changed",
+                "The image changed while the speckles were being removed, so the result was "
+                "not used.\n\nPlease run Process > Remove Speckles again."
+            )
+            self.status_bar.showMessage("Remove Speckles: not applied - the image changed meanwhile")
+            return
+
+        settings, unit = self._speckle_settings, self._speckle_unit
+        self.current_image_data = cleaned
+        if self.data_mode == '4d_time_series_streaming':
+            self.series_speckles = settings
+            self._set_title(self._series_source_label())
+        else:
+            self._image_notes.append(settings.short_description())
+            self._set_title(self._image_source_label())
+
+        # A connected-components result describes the image before cleaning. (The display
+        # range stays 0 to 1: the image is still binary.)
+        self._reset_cc_state()
+        self.display_current_slice()
+
+        changes = []
+        if settings.foreground_max_size:
+            changes.append(f"{removed:,} foreground {unit}s became background (0).")
+        if settings.background_max_size:
+            changes.append(f"{filled:,} background {unit}s became foreground (1).")
+        message = f"Speckles removed: {settings.describe(unit)}.\n\n" + "\n".join(changes)
+        if self.data_mode == '4d_time_series_streaming':
+            message += ("\n\nThese counts are for the time step shown. Every other time step is "
+                        "cleaned the same way when it is loaded for a calculation.")
+        self.status_bar.showMessage(f"Speckles removed: {removed:,} {unit}s removed, {filled:,} filled")
+        QMessageBox.information(self, "Remove Speckles", message)
+
+    def on_speckle_error(self, error_msg: str):
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setMaximum(0)
+        QMessageBox.critical(self, "Remove Speckles Error", f"Removing speckles failed:\n{error_msg}")
+        self.status_bar.showMessage(f"Error: {error_msg}")
+
     def _apply_crop(self, box: CropBox, description: str):
         """
         Replace the current image with the contents of `box` and refresh the whole view.
@@ -2134,8 +2380,9 @@ class ImageViewer(QMainWindow):
             source_label = self._series_source_label()
         else:
             # Shown in the window title, e.g. "sample.tif (box crop)".
-            base_name = os.path.basename(self.current_file_path) if self.current_file_path else "image"
-            source_label = f"{base_name} ({description})"
+            if description not in self._image_notes:
+                self._image_notes.append(description)
+            source_label = self._image_source_label()
 
         # Keep the names of the slices that survive the crop, so a later Save As > Image
         # Sequence still writes e.g. "rock_0250.tif" for what was slice 250 before cropping.
@@ -2192,6 +2439,8 @@ class ImageViewer(QMainWindow):
 
         if self.current_image_data is None:
             QMessageBox.warning(self, "No Image", "Please open an image first.")
+            return
+        if self._series_speckles_block("cropped"):
             return
 
         n_slices, height, width = self._crop_dims()
@@ -2265,7 +2514,7 @@ class ImageViewer(QMainWindow):
     def open_preview_time_step_dialog(self):
         """
         Process > Cropping > Preview Time Step...: time series of 3D volumes only (only one
-        time step is in memory). Load another time step as the preview, with the series crop and foreground value applied - e.g. to
+        time step is in memory). Load another time step as the preview, with the series crop, foreground value and speckle removal applied - e.g. to
         check that a crop chosen on the first time step still lies inside the sample at the
         last one. Calculations and the export are not affected by which step is shown.
         """
@@ -2285,7 +2534,7 @@ class ImageViewer(QMainWindow):
 
         item, ok = QInputDialog.getItem(
             self, "Preview Time Step",
-            "Time step to show (loaded with the current crop and binarization):",
+            "Time step to show (loaded with the current crop, binarization and speckle removal):",
             items, self.preview_time_index, False,
         )
         if not ok:
@@ -2296,6 +2545,7 @@ class ImageViewer(QMainWindow):
             loaded = self._load_volumes_with_progress(
                 [self.current_volume_sources[t]],
                 crop_box=self.series_crop_box, foreground_value=self.series_foreground_value,
+                speckles=self.series_speckles,
             )
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Could not load time step {labels[t]}:\n{e}")
@@ -2814,8 +3064,9 @@ class ImageViewer(QMainWindow):
                 signed_delta_omega=dialog.get_signed_delta_omega(),
                 stack_labels=self.stack_labels,
                 reverse = dialog.get_reverse_direction(),
-                # the series crop/binarization, applied to each volume as it loads
+                # the series crop/binarization/speckle removal, applied to each volume as it loads
                 crop_box=self.series_crop_box, foreground_value=self.series_foreground_value,
+                speckles=self.series_speckles,
             )
         else:
             self.evolution_thread = SliceEvolutionThread(
@@ -2964,8 +3215,9 @@ class ImageViewer(QMainWindow):
                 dialog.get_num_points(),
                 stack_labels= self.stack_labels,
                 reverse = dialog.get_reverse_direction(),
-                # the series crop/binarization, applied to each volume as it loads
+                # the series crop/binarization/speckle removal, applied to each volume as it loads
                 crop_box=self.series_crop_box, foreground_value=self.series_foreground_value,
+                speckles=self.series_speckles,
             )
 
         else:
@@ -3051,8 +3303,9 @@ class ImageViewer(QMainWindow):
                 dialog.get_resolution(),
                 stack_labels=self.stack_labels,
                 reverse=dialog.get_reverse_direction(),
-                # the series crop/binarization, applied to each volume as it loads
+                # the series crop/binarization/speckle removal, applied to each volume as it loads
                 crop_box=self.series_crop_box, foreground_value=self.series_foreground_value,
+                speckles=self.series_speckles,
             )
 
         else:

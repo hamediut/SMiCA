@@ -13,7 +13,7 @@ A GUI application for analyzing microstructure images using correlation function
 - **Single 2D/3D images**: open a binary TIF/TIFF file directly (multi-page TIFF = 3D volume).
 - **3D volume from Z-slice folder**: assemble one 3D volume from a folder of 2D slice files.
 - **Time series / 4D datasets from a folder**: each time step can be a single 2D slice, a full 3D volume (one multi-page TIFF), or a subfolder of 2D slices (one subfolder per time step), sorted by a number extracted from the file or subfolder names (with a range/select picker). Folders are listed and slice files read in parallel, so large datasets on slow network drives open much faster.
-- **Time series of 3D volumes, one volume at a time**: a 4D dataset (e.g. dozens of XCT volumes) is never loaded as a whole - only the file paths are kept, the first time step is shown as a preview, and the calculations load, process, and discard one volume at a time. Peak memory stays at "one volume's worth" regardless of how many time steps there are, so datasets far larger than the RAM can be analysed. A crop and binarization chosen on the preview are applied to every volume as it is loaded, and `Preview Time Step` shows any other time step with them applied.
+- **Time series of 3D volumes, one volume at a time**: a 4D dataset (e.g. dozens of XCT volumes) is never loaded as a whole - only the file paths are kept, the first time step is shown as a preview, and the calculations load, process, and discard one volume at a time. Peak memory stays at "one volume's worth" regardless of how many time steps there are, so datasets far larger than the RAM can be analysed. A crop, binarization and speckle removal chosen on the preview are applied to every volume as it is loaded, and `Preview Time Step` shows any other time step with them applied.
 - **Interactive viewer**: slice slider for 3D volumes, 2D time series and the time step shown of a 4D time series, real-time pixel value on hover, coordinate tracking.
 - **Long file paths**: images in deeply nested folders (paths over Windows' 260-character limit) load normally.
 
@@ -21,10 +21,11 @@ A GUI application for analyzing microstructure images using correlation function
 
 - **Binarize**: pick the pixel value of the phase of interest; it becomes the foreground (1) and everything else the background (0).
 - **Crop Box**: choose the box to keep by hand - in X/Y a square centered in the image (only its side is chosen) or any box, typed in or drawn on the image with the mouse (drag inside it to move it, drag its edges and corners to resize it), and for volumes a range of Z slices, optionally a cube. The box is shown on the image while choosing (dashed on slices outside the Z range), and the dialog doesn't block the viewer, so you can scroll through the slices to check that the box stays inside the sample. Works on 2D images, 2D time series (X/Y only), 3D volumes and 4D time series (the box is cut from every time step).
-- **Save As**: save the image currently in the viewer, e.g. after binarizing or cropping, as losslessly compressed (Deflate) TIFFs - every value is kept, and segmented images become many times smaller:
+- **Remove Speckles**: clean isolated specks (segmentation noise, or structure below the resolution) out of a binary image before any analysis, so that every calculation uses the same cleaned image: isolated objects of the foreground up to N pixels/voxels are removed, and isolated objects of the background up to N pixels/voxels, enclosed by the foreground, are filled (default: both on, N = 1). Each speck adds +1 to the Euler characteristic (as much as a whole connected pore network), a one-voxel chord to the chord lengths, and a component to Connected Components: on a 2980 x 855 x 855 sandstone volume, 68 220 single pore voxels and 7 226 single solid voxels turned the pore space's Euler characteristic from -44 696 into +29 870. Objects are made of voxels sharing a face (6 neighbours; pixels sharing an edge in 2D) by default, the way the Minkowski Euler characteristic counts them; 26 (8 in 2D) can be chosen. The background always uses the other rule, the way the Euler characteristic counts holes and cavities. Works on 2D images, 2D time series (each frame on its own), 3D volumes of any size (cleaned in blocks of slices, with the same result as the whole volume at once) and 4D time series (every time step is cleaned as it loads; crop and binarize first). The window title says what was cleaned.
+- **Save As**: save the image currently in the viewer, e.g. after binarizing, cropping or removing speckles, as losslessly compressed (Deflate) TIFFs - every value is kept, and segmented images become many times smaller:
   - *Image Sequence*: one TIFF file per slice in a chosen folder. Slices keep their original file names (or `<name>_0000.tif`, ... for a volume opened from one multi-page TIFF), so each slice keeps its original slice number, also after cropping.
   - *Single Image*: one TIFF file - a multi-page TIFF for a 3D volume.
-  - *Time Series*: for a 4D time series, one multi-page TIFF per time step, named after its subfolder or file, cropped (and binarized, if it was) - only the slices inside the crop are read. Meant for large datasets: read them once, then work from compact local files (import the folder again with "a full 3D volume" per time step). An export can be cancelled and continued later; an `export_info.json` records how the files were made.
+  - *Time Series*: for a 4D time series, one multi-page TIFF per time step, named after its subfolder or file, cropped (and binarized and cleaned of speckles, if it was) - only the slices inside the crop are read. Meant for large datasets: read them once, then work from compact local files (import the folder again with "a full 3D volume" per time step). An export can be cancelled and continued later; an `export_info.json` records how the files were made.
 
 ### Statistical Microstructure Descriptors (SMDs)
 
@@ -57,6 +58,7 @@ A GUI application for analyzing microstructure images using correlation function
 - Computed via [QuantImPy](https://github.com/boeleman/quantimpy), with the library's internal Mecke-normalization constants corrected back out so the reported values are the true physical/topological quantities (matching the classical integral-geometry definitions), not QuantImPy's raw normalized output. The area/volume is the count of foreground pixels/voxels (QuantImPy leaves out the last row and column), so the area and volume fractions equal the phase fraction.
 - The 3D mean curvature (the integral of (k1 + k2)/2 over the surface) is computed by this app, with the same method as QuantImPy (Crofton's formula over 13 lattice directions; Ohser & Mücklich, 2000; Lang et al., 2001). QuantImPy's own value is wrong for concave surfaces: a negative count is stored in an unsigned integer and wraps around to a huge positive number. The mean curvature is positive for convex shapes (grains) and negative for concave ones (cavities, the pore space around grains); the background always has exactly minus the foreground's value. Accuracy is about 1% for structures without a preferred direction; structures lined up with the image axes come out lower (a cylinder along Z: 0.93 x its true value).
 - 3D volumes of any size: QuantImPy crashes on volumes of more than 2^31 voxels (e.g. 2980 x 855 x 855), so a volume is passed to it in Z-chunks that share one slice. This gives the same result as the whole volume and needs much less memory.
+- Segmentation noise: each isolated speck of either phase adds +1 to the Euler characteristic, so thousands of them can change its sign. Clean them first with `Process > Remove Speckles` (see above).
 - Single-image results in a table with CSV export, or evolution across a 2D/3D time series or 4D dataset (4D: one volume loaded at a time, as above).
 
 ### Connected Components & Shape Measurements
@@ -178,7 +180,8 @@ This is what you'd use while actively editing the source in an editor like VS Co
 2. **Prepare the image** (`Process` menu):
    - `Binarize` - pick which pixel value is the foreground; everything else becomes background. Needed for multi-label (segmented) images before running the analyses.
    - `Cropping > Crop Box (X, Y and Z)...` - crop by hand: a centered square or any box (typed in, or drawn on the image with `Draw rectangle`), plus a range of Z slices for volumes.
-   - `Cropping > Preview Time Step...` - for a time series of 3D volumes: show another time step with the crop and binarization applied, e.g. to check the crop still fits the sample there.
+   - `Cropping > Preview Time Step...` - for a time series of 3D volumes: show another time step with the crop, binarization and speckle removal applied, e.g. to check the crop still fits the sample there.
+   - `Remove Speckles...` - after binarizing (and cropping): remove isolated foreground specks and fill isolated background specks, up to a chosen size (default 1 pixel/voxel each).
 
 3. **Run an analysis**:
    - `SMDs > Calculate SMDs` (or `Calculate Slice Evolution` for a stack) - select which functions to compute.
@@ -199,7 +202,7 @@ This is what you'd use while actively editing the source in an editor like VS Co
 
 4. **Export results**: every plot window has `File > Save Plot as Image` and `File > Export Data as CSV`; the Minkowski and connected-components results tables have their own `Save to CSV...` button.
 
-5. **Save the processed image** (`File > Save As`, losslessly compressed TIFFs): `Image Sequence` (one TIFF per slice, keeping the original slice names), `Single Image` (one TIFF, multi-page for a 3D volume), or `Time Series` for a 4D time series (one TIFF per time step, with the crop applied).
+5. **Save the processed image** (`File > Save As`, losslessly compressed TIFFs): `Image Sequence` (one TIFF per slice, keeping the original slice names), `Single Image` (one TIFF, multi-page for a 3D volume), or `Time Series` for a 4D time series (one TIFF per time step, with the crop, binarization and speckle removal applied).
 
 
 ## Project Structure
@@ -211,7 +214,7 @@ SMiCA/
 │       ├── main.py          # Entry point
 │       ├── gui/             # Main window, menus, and one settings-dialog/plot-window pair per analysis
 │       ├── analysis/        # Analysis algorithms, no Qt dependency (SMDs, chord length, REV/RES, Minkowski functionals, connected components)
-│       ├── processing/      # Image processing, no Qt dependency (cropping)
+│       ├── processing/      # Image processing, no Qt dependency (cropping, speckle removal)
 │       └── utils/           # Image loading/saving utilities, and the 4D time series export
 ├── tests/                   # Unit tests
 ├── notebooks/               # Validation/comparison notebooks
@@ -302,6 +305,8 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Version History
 
+- **Unreleased**
+  - `Process > Remove Speckles`: remove isolated specks of the foreground and fill isolated specks of the background, up to a chosen size (default 1 pixel/voxel each, face connectivity), before any analysis - so segmentation noise no longer swamps the Euler characteristic, and every analysis uses the same cleaned image. For 2D images, 2D time series, 3D volumes of any size and 4D time series (applied to every time step as it loads, and recorded in `export_info.json` by `Save As > Time Series`)
 - **v0.4.1** (2026-12) - Minkowski functionals: no crash on large 3D volumes, correct mean curvature for concave structures
   - Fix: 3D Minkowski functionals no longer crash the program on volumes of more than 2^31 voxels (e.g. a 4D time step of 2980 x 855 x 855); they are computed in Z-chunks, with the same result and less memory
   - Fix: 3D mean curvature is now right for concave structures (cavities, pore space). QuantImPy returned a huge positive number whenever a count that should be negative wrapped around in an unsigned integer; the app now computes the mean curvature itself with signed counts. Convex structures inside the image give the same values as before; for structures cut by the image border the values change very slightly (0.004% on a 2980 x 855 x 855 sandstone volume)

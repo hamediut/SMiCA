@@ -10,6 +10,7 @@ import pytest
 import tifffile
 
 from src.micro_gui.processing.cropping import CropBox
+from src.micro_gui.processing.speckles import SpeckleSettings
 from src.micro_gui.utils.time_series_export import (
     PART_SUFFIX,
     UNITS_PER_VOLUME,
@@ -112,10 +113,10 @@ def test_error_while_writing_leaves_no_half_written_file(tmp_path, monkeypatch):
 # --- export_info.json -------------------------------------------------------------------------
 
 def make_info(crop_box=CropBox(10, 890, 100, 980, 120, 1000), binarized=False, foreground=np.uint8(2),
-              steps=(("a.tif", "a", 0), ("b.tif", "b", 5))):
+              steps=(("a.tif", "a", 0), ("b.tif", "b", 5)), speckles=None):
     return make_export_info(
         r"X:\data\scan", crop_box, foreground, binarized,
-        volume_shape_zyx=(880, 880, 880), dtype=np.uint8, time_steps=list(steps),
+        volume_shape_zyx=(880, 880, 880), dtype=np.uint8, time_steps=list(steps), speckles=speckles,
     )
 
 
@@ -149,6 +150,20 @@ def test_settings_conflict():
     other_case = dict(base, source_folder=r"x:\DATA\scan")  # same folder on Windows
     if os.name == "nt":
         assert find_settings_conflict(base, other_case) is None
+
+
+def test_speckle_removal_is_recorded_and_must_match():
+    cleaned = make_info(speckles=SpeckleSettings(1, 2, 'face'))
+    assert cleaned["speckles"] == {"foreground_max_size": 1, "background_max_size": 2, "connectivity": "face"}
+    assert make_info()["speckles"] is None
+
+    assert find_settings_conflict(make_info(), cleaned) == "speckles"
+    assert find_settings_conflict(cleaned, make_info(speckles=SpeckleSettings(1, 1, 'face'))) == "speckles"
+    # an export made before Remove Speckles existed has no entry: it removed none
+    older = make_info()
+    del older["speckles"]
+    assert find_settings_conflict(older, make_info()) is None
+    assert find_settings_conflict(older, cleaned) == "speckles"
 
 
 def test_merge_keeps_earlier_time_steps():

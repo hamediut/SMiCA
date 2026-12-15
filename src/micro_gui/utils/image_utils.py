@@ -10,6 +10,8 @@ import numpy as np
 from PIL import Image
 import tifffile
 
+from ..processing.speckles import remove_speckles
+
 
 def long_path_safe(file_path):
     """
@@ -245,8 +247,8 @@ def binarize(image, foreground_value):
     return (image == foreground_value).view(np.uint8)
 
 
-def load_volume(source, crop_box=None, foreground_value=None,
-                progress_callback=None, should_cancel=None):
+def load_volume(source, crop_box=None, foreground_value=None, speckles=None,
+                progress_callback=None, should_cancel=None, speckle_progress_callback=None):
     """
     Load the 3D volume of ONE time step of a 4D dataset.
 
@@ -256,7 +258,8 @@ def load_volume(source, crop_box=None, foreground_value=None,
           see File > Import Time Series).
 
     Every place that loads a time step goes through this function, so it works the same
-    for both storage layouts.
+    for both storage layouts, and the series' crop, binarization and speckle removal are
+    applied in the same order everywhere.
 
     Args:
         source: see above.
@@ -264,8 +267,13 @@ def load_volume(source, crop_box=None, foreground_value=None,
             full volume. For a list of slices only the slice files inside its Z range are
             read (see load_slice_stack); a multi-page TIFF is read whole, then cropped.
         foreground_value: optional - binarize after loading (see binarize()).
-        progress_callback, should_cancel: see run_in_parallel. Only used for a list of
-            slices; a multi-page TIFF is read in one go.
+        speckles: optional SpeckleSettings - remove speckles after binarizing (see
+            processing/speckles.py).
+        progress_callback, should_cancel: see run_in_parallel. progress_callback is only
+            used for a list of slices (a multi-page TIFF is read in one go);
+            should_cancel is also checked while removing speckles.
+        speckle_progress_callback: optional f(done, total) while removing speckles (see
+            remove_speckles).
 
     Returns:
         the (Z, Y, X) volume, or None if should_cancel() returned True.
@@ -286,6 +294,10 @@ def load_volume(source, crop_box=None, foreground_value=None,
 
     if foreground_value is not None:
         volume = binarize(volume, foreground_value)
+    if speckles is not None:
+        if remove_speckles(volume, speckles, progress_callback=speckle_progress_callback,
+                           should_cancel=should_cancel) is None:
+            return None
     return volume
 
 

@@ -1,14 +1,15 @@
 """
 File > Save As > Time Series: write every time step of a 4D dataset as its own multi-page
-TIFF file, with the crop and binarization recorded for the series applied.
+TIFF file, with the crop, binarization and speckle removal recorded for the series applied.
 
 Meant for large datasets, e.g. thousands of slice files per time step on a slow network
 share: they are read ONCE (only the slices inside the crop), and every later analysis
 reads the compact exported files instead - one file per time step, ideally on a local disk.
 
 Next to the volumes an `export_info.json` file records how they were made (source folder,
-crop box, binarization), so the export can be traced later, and so an interrupted export
-can be continued safely - only into a folder whose earlier export used the same settings.
+crop box, binarization, speckle removal), so the export can be traced later, and so an
+interrupted export can be continued safely - only into a folder whose earlier export used
+the same settings.
 
 GUI-free, so it runs in a background QThread (ExportTimeSeriesThread in image_viewer.py)
 and can be tested without Qt.
@@ -31,8 +32,11 @@ PART_SUFFIX = ".part"
 # Progress is reported in thousandths of a volume, so it moves while one volume loads.
 UNITS_PER_VOLUME = 1000
 
-# The info entries that must match for two exports to share a folder.
-_SETTING_KEYS = ("source_folder", "crop_box", "binarized", "foreground_value", "volume_shape_zyx", "dtype")
+# The info entries that must match for two exports to share a folder. ("speckles" is
+# missing from exports made before Remove Speckles existed - read as None, i.e. none
+# removed, which is what they did.)
+_SETTING_KEYS = ("source_folder", "crop_box", "binarized", "foreground_value", "speckles",
+                 "volume_shape_zyx", "dtype")
 
 
 def _plain(value):
@@ -41,7 +45,7 @@ def _plain(value):
 
 
 def make_export_info(source_folder, crop_box, foreground_value, binarized,
-                     volume_shape_zyx, dtype, time_steps):
+                     volume_shape_zyx, dtype, time_steps, speckles=None):
     """
     The contents of export_info.json for one export.
 
@@ -55,6 +59,7 @@ def make_export_info(source_folder, crop_box, foreground_value, binarized,
         volume_shape_zyx: shape of every exported volume.
         dtype: data type of the exported volumes.
         time_steps: list of (file_name, source_name, sort_value), one per time step.
+        speckles: Process > Remove Speckles' SpeckleSettings for the series, or None.
     """
     return {
         "created_by": "SMiCA - File > Save As > Time Series",
@@ -64,6 +69,8 @@ def make_export_info(source_folder, crop_box, foreground_value, binarized,
         "binarized": bool(binarized),
         # Only recorded when it was applied to the files - otherwise they keep every label.
         "foreground_value": _plain(foreground_value) if binarized else None,
+        # e.g. {"foreground_max_size": 1, "background_max_size": 1, "connectivity": "face"}
+        "speckles": None if speckles is None else dataclasses.asdict(speckles),
         "volume_shape_zyx": [int(n) for n in volume_shape_zyx],
         "dtype": str(dtype),
         # Lossless - the files hold exactly the values shown in the viewer.

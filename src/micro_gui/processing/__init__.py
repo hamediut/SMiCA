@@ -9,9 +9,15 @@ from .cropping import (
     combine_crop_boxes,
     crop_image,
 )
+from .speckles import (
+    SpeckleSettings,
+    remove_speckles,
+)
 
 __all__ = [
     'CropBox',
     'combine_crop_boxes',
     'crop_image',
+    'SpeckleSettings',
+    'remove_speckles',
 ]
