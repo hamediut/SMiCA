@@ -305,7 +305,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Version History
 
-- **Unreleased**
+- **v0.5.0** (2026-12) - Remove Speckles: clean segmentation noise once, before any analysis
   - `Process > Remove Speckles`: remove isolated specks of the foreground and fill isolated specks of the background, up to a chosen size (default 1 pixel/voxel each, face connectivity), before any analysis - so segmentation noise no longer swamps the Euler characteristic, and every analysis uses the same cleaned image. For 2D images, 2D time series, 3D volumes of any size and 4D time series (applied to every time step as it loads, and recorded in `export_info.json` by `Save As > Time Series`)
 - **v0.4.1** (2026-12) - Minkowski functionals: no crash on large 3D volumes, correct mean curvature for concave structures
   - Fix: 3D Minkowski functionals no longer crash the program on volumes of more than 2^31 voxels (e.g. a 4D time step of 2980 x 855 x 855); they are computed in Z-chunks, with the same result and less memory

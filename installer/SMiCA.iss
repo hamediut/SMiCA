@@ -8,7 +8,7 @@
 
 #define MyAppName "SMiCA"
 ; Keep in step with version= in setup.py and __version__ in src/micro_gui/__init__.py
-#define MyAppVersion "0.4.1"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "Hamed Amiri"
 #define MyAppExeName "SMiCA.exe"
 
